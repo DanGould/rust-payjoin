@@ -29,6 +29,9 @@ pub(crate) enum InternalBuildSenderError {
     ChangeIndexPointsAtPayee,
     InputWeight(crate::psbt::InputWeightError),
     AddressType(crate::psbt::AddressTypeError),
+    /// The URI's `PQ` parameter is not a 32-byte commitment
+    #[cfg(all(feature = "v2", feature = "pq"))]
+    InvalidPqParam(crate::uri::v2::InvalidPqParam),
 }
 
 impl From<InternalBuildSenderError> for BuildSenderError {
@@ -60,6 +63,8 @@ impl fmt::Display for BuildSenderError {
             ChangeIndexPointsAtPayee => write!(f, "fee output index is points at output belonging to the payee"),
             AddressType(e) => write!(f, "can not determine input address type: {e}"),
             InputWeight(e) => write!(f, "can not determine expected input weight: {e}"),
+            #[cfg(all(feature = "v2", feature = "pq"))]
+            InvalidPqParam(e) => write!(f, "{e}"),
         }
     }
 }
@@ -83,6 +88,8 @@ impl std::error::Error for BuildSenderError {
             ChangeIndexPointsAtPayee => None,
             AddressType(error) => Some(error),
             InputWeight(error) => Some(error),
+            #[cfg(all(feature = "v2", feature = "pq"))]
+            InvalidPqParam(error) => Some(error),
         }
     }
 }

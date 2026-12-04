@@ -501,9 +501,23 @@ impl PsbtContext {
 pub struct OriginalPayload {
     psbt: Psbt,
     params: Params,
+    /// Present when the payload arrived in a post-quantum Message A, whose replies must be
+    /// post-quantum too.
+    #[cfg(feature = "v2")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq_reply: Option<crate::pq::ReplySecret>,
 }
 
 impl OriginalPayload {
+    pub(crate) fn new(psbt: Psbt, params: Params) -> Self {
+        Self {
+            psbt,
+            params,
+            #[cfg(feature = "v2")]
+            pq_reply: None,
+        }
+    }
+
     // Calculates the fee rate of the original proposal PSBT.
     fn psbt_fee_rate(&self) -> Result<FeeRate, InternalPayloadError> {
         let original_psbt_fee = self.psbt.fee().map_err(|e| {
@@ -684,7 +698,7 @@ pub(crate) mod tests {
     pub(crate) fn original_from_test_vector() -> OriginalPayload {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::One])
             .expect("Could not parse params from query str");
-        OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params }
+        OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params)
     }
 
     pub(crate) fn original_missing_prevtxout_from_test_vector() -> OriginalPayload {
@@ -695,7 +709,7 @@ pub(crate) mod tests {
             psbtin.non_witness_utxo = None;
             psbtin.witness_utxo = None;
         }
-        OriginalPayload { psbt: psbt.clone(), params }
+        OriginalPayload::new(psbt.clone(), params)
     }
 
     pub(crate) fn psbt_context_from_test_vector() -> PsbtContext {

@@ -17,6 +17,11 @@ pub(crate) enum InternalCreateRequestError {
     Hpke(crate::hpke::HpkeError),
     OhttpEncapsulation(crate::ohttp::OhttpEncapsulationError),
     Expired(Time),
+    /// The receiver's post-quantum keys must be fetched before Message A
+    PqKeysPending,
+    /// The session isn't waiting for the receiver's post-quantum keys
+    #[cfg(feature = "pq")]
+    NoPqKeysPending,
 }
 
 impl fmt::Display for CreateRequestError {
@@ -28,6 +33,11 @@ impl fmt::Display for CreateRequestError {
             Hpke(e) => write!(f, "v2 error: {e}"),
             OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
             Expired(_expiration) => write!(f, "session expired"),
+            PqKeysPending =>
+                write!(f, "the receiver's post-quantum keys must be fetched before Message A"),
+            #[cfg(feature = "pq")]
+            NoPqKeysPending =>
+                write!(f, "the session isn't waiting for the receiver's post-quantum keys"),
         }
     }
 }
@@ -41,6 +51,9 @@ impl std::error::Error for CreateRequestError {
             Hpke(error) => Some(error),
             OhttpEncapsulation(error) => Some(error),
             Expired(_) => None,
+            PqKeysPending => None,
+            #[cfg(feature = "pq")]
+            NoPqKeysPending => None,
         }
     }
 }
@@ -71,6 +84,12 @@ pub(crate) enum InternalDecapsulationError {
     Hpke(crate::hpke::HpkeError),
     /// The directory returned a bad response
     DirectoryResponse(DirectoryResponseError),
+    /// The session isn't waiting for the receiver's post-quantum keys
+    #[cfg(feature = "pq")]
+    NoPqKeysPending,
+    /// The key message was malformed or didn't match the URI's commitment
+    #[cfg(feature = "pq")]
+    PqKeyMessage(crate::pq::KeyMessageError),
 }
 
 impl fmt::Display for DecapsulationError {
@@ -80,6 +99,11 @@ impl fmt::Display for DecapsulationError {
         match &self.0 {
             Hpke(error) => write!(f, "HPKE error: {error}"),
             DirectoryResponse(e) => write!(f, "Directory response error: {e}"),
+            #[cfg(feature = "pq")]
+            NoPqKeysPending =>
+                write!(f, "The session isn't waiting for the receiver's post-quantum keys"),
+            #[cfg(feature = "pq")]
+            PqKeyMessage(e) => write!(f, "Invalid post-quantum key message: {e}"),
         }
     }
 }
@@ -91,6 +115,10 @@ impl std::error::Error for DecapsulationError {
         match &self.0 {
             Hpke(error) => Some(error),
             DirectoryResponse(e) => Some(e),
+            #[cfg(feature = "pq")]
+            NoPqKeysPending => None,
+            #[cfg(feature = "pq")]
+            PqKeyMessage(e) => Some(e),
         }
     }
 }

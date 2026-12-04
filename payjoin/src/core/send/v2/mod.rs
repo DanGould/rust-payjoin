@@ -36,11 +36,18 @@ use super::*;
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
-use crate::ohttp::{ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse};
+#[cfg(feature = "pq")]
+use crate::ohttp::DirectoryResponseError;
+use crate::ohttp::{
+    ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse, PqOhttpKeys,
+};
+#[cfg(feature = "pq")]
+use crate::persist::MaybeFatalTransitionWithNoResults;
 use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
+use crate::pq::{Commitment, ReplySecret, SeededRng, EK_BYTES};
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -57,6 +64,7 @@ pub struct SenderBuilder {
     pj_param: crate::uri::v2::PjParam,
     output_substitution: OutputSubstitution,
     psbt_ctx_builder: PsbtContextBuilder,
+    pq: Option<Commitment>,
 }
 
 impl SenderBuilder {
@@ -108,6 +116,30 @@ impl SenderBuilder {
             // malicious man in the middle can't substitute outputs, only the receiver can.
             output_substitution: OutputSubstitution::Enabled,
             psbt_ctx_builder: PsbtContextBuilder::new(psbt, address.script_pubkey(), amount),
+            pq: None,
+        }
+    }
+
+    /// Use BIP 77's post-quantum layer when the receiver's URI offers it.
+    ///
+    /// When the URI has no `PQ` parameter the builder is unchanged and the session is classic.
+    /// Otherwise the session starts by fetching the receiver's post-quantum keys from the
+    /// directory and checking them against the URI: see
+    /// [`Sender<WithReplyKey>::create_pq_key_request`]. Only then can it post the Original PSBT.
+    ///
+    /// Once a URI offers the post-quantum layer, a sender that implements it must not send the
+    /// classic form, so a session from this builder never does, unless the keys that match the
+    /// URI name a suite this crate doesn't implement. Only the receiver could have chosen that
+    /// suite, so the session then continues as classic BIP 77.
+    ///
+    /// Fails if the URI's `PQ` parameter is not a commitment.
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn post_quantum(self) -> Result<Self, BuildSenderError> {
+        match self.pj_param.pq_commitment() {
+            None => Ok(self),
+            Some(Err(e)) => Err(crate::send::InternalBuildSenderError::InvalidPqParam(e).into()),
+            Some(Ok(commitment)) => Ok(Self { pq: Some(commitment), ..self }),
         }
     }
 
@@ -136,7 +168,7 @@ impl SenderBuilder {
     ) -> Result<NextStateTransition<SessionEvent, Sender<WithReplyKey>>, BuildSenderError> {
         let psbt_ctx =
             self.psbt_ctx_builder.build_recommended(min_fee_rate, self.output_substitution)?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx))
+        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq))
     }
 
     /// Offer the receiver contribution to pay for his input.
@@ -169,7 +201,7 @@ impl SenderBuilder {
             clamp_fee_contribution,
             self.output_substitution,
         )?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx))
+        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq))
     }
 
     /// Perform Payjoin without incentivizing the payee to cooperate.
@@ -186,7 +218,7 @@ impl SenderBuilder {
         let psbt_ctx = self
             .psbt_ctx_builder
             .build_non_incentivizing(min_fee_rate, self.output_substitution)?;
-        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx))
+        Ok(Self::v2_transition_from_psbt_ctx(self.pj_param, psbt_ctx, self.pq))
     }
 
     /// Helper function that takes a V1 sender build result and wraps it in a V2 Sender,
@@ -194,8 +226,9 @@ impl SenderBuilder {
     fn v2_transition_from_psbt_ctx(
         pj_param: PjParam,
         psbt_ctx: PsbtContext,
+        pq: Option<Commitment>,
     ) -> NextStateTransition<SessionEvent, Sender<WithReplyKey>> {
-        let sender = Sender::new(pj_param, psbt_ctx);
+        let sender = Sender::new(pj_param, psbt_ctx, pq.map(SenderPq::new));
         NextStateTransition::success(
             SessionEvent::Created(Box::new(sender.session_context.clone())),
             sender,
@@ -246,23 +279,126 @@ pub struct SessionContext {
     pub(crate) psbt_ctx: PsbtContext,
     /// The secret key to decrypt the receiver's reply.
     pub(crate) reply_key: HpkeSecretKey,
+    /// The receiver's post-quantum keys, when the session uses BIP 77's post-quantum layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq: Option<SenderPq>,
 }
 
 impl SessionContext {
     fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
-        let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+        full_relay_url(&self.pj_param, ohttp_relay)
+    }
 
-        // Only reveal scheme and authority to the relay
-        let directory_base = self
-            .pj_param
-            .endpoint()
-            .join("/")
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+    /// The receiver's verified post-quantum keys, or `None` for a classic session. Fails while
+    /// the keys are still to be fetched, because the session must not fall back to classic.
+    fn pq_keys(&self) -> Result<Option<&PqKeys>, InternalCreateRequestError> {
+        match &self.pq {
+            None => Ok(None),
+            Some(pq) => pq.keys.as_ref().map(Some).ok_or(InternalCreateRequestError::PqKeysPending),
+        }
+    }
 
-        // Append that information as a path to the relay URL
-        relay_base
-            .join(&format!("/{directory_base}"))
-            .map_err(|e| InternalCreateRequestError::Url(e.into()))
+    /// Whether `next` is this context with its pending post-quantum keys resolved: verified
+    /// keys under the same commitment and seed, or a classic session.
+    fn resolves_pq_keys(&self, next: &SessionContext) -> bool {
+        let Some(pq) = self.pq.as_ref().filter(|pq| pq.keys.is_none()) else { return false };
+        let pq_resolved = match &next.pq {
+            None => true,
+            Some(next_pq) =>
+                next_pq.keys.is_some()
+                    && next_pq.commitment == pq.commitment
+                    && next_pq.encapsulation_seed == pq.encapsulation_seed,
+        };
+        pq_resolved
+            && next.pj_param == self.pj_param
+            && next.psbt_ctx == self.psbt_ctx
+            && next.reply_key == self.reply_key
+    }
+}
+
+fn full_relay_url(
+    pj_param: &PjParam,
+    ohttp_relay: impl IntoUrl,
+) -> Result<Url, InternalCreateRequestError> {
+    let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+
+    // Only reveal scheme and authority to the relay
+    let directory_base =
+        pj_param.endpoint().join("/").map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+
+    // Append that information as a path to the relay URL
+    relay_base
+        .join(&format!("/{directory_base}"))
+        .map_err(|e| InternalCreateRequestError::Url(e.into()))
+}
+
+/// The post-quantum state of a sender session: the URI's commitment, the seed of this sender's
+/// ML-KEM encapsulation, and the receiver's keys once fetched and checked against the commitment.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SenderPq {
+    commitment: Commitment,
+    /// Drawn when the session is created and stored with it. It must not be derived from any
+    /// secp256k1 secret: whoever recovers such a secret could then recompute the ML-KEM shared
+    /// secret and open the post-quantum layer.
+    encapsulation_seed: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keys: Option<PqKeys>,
+}
+
+/// The receiver's post-quantum keys, as checked against the URI's commitment.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PqKeys {
+    ek: Vec<u8>,
+    ohttp_keys: PqOhttpKeys,
+}
+
+impl SenderPq {
+    fn new(commitment: Commitment) -> Self {
+        let mut encapsulation_seed = [0u8; 32];
+        hpke::rand_core::RngCore::fill_bytes(&mut hpke::rand_core::OsRng, &mut encapsulation_seed);
+        Self { commitment, encapsulation_seed, keys: None }
+    }
+
+    /// Message A, whose inner layer is the same on every call so that any copy the receiver
+    /// reads matches [`SenderPq::reply_secret`].
+    fn encrypt_message_a(
+        &self,
+        body: Vec<u8>,
+        reply_pk: &crate::HpkePublicKey,
+        receiver_pk: &crate::HpkePublicKey,
+    ) -> Result<(Vec<u8>, ReplySecret), crate::hpke::HpkeError> {
+        crate::pq::encrypt_message_a(
+            body,
+            reply_pk,
+            receiver_pk,
+            self.ek()?,
+            &mut hpke::rand_core::OsRng,
+            &mut SeededRng::new(self.encapsulation_seed),
+        )
+    }
+
+    fn reply_secret(
+        &self,
+        reply_pk: &crate::HpkePublicKey,
+        receiver_pk: &crate::HpkePublicKey,
+    ) -> Result<ReplySecret, crate::hpke::HpkeError> {
+        self.encrypt_message_a(Vec::new(), reply_pk, receiver_pk).map(|(_, secret)| secret)
+    }
+
+    fn ek(&self) -> Result<&[u8; EK_BYTES], crate::hpke::HpkeError> {
+        self.keys
+            .as_ref()
+            .and_then(|keys| keys.ek.as_slice().try_into().ok())
+            .ok_or(crate::hpke::HpkeError::InvalidKeyLength)
+    }
+}
+
+impl std::fmt::Debug for SenderPq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderPq")
+            .field("commitment", &self.commitment)
+            .field("ohttp_keys", &self.keys.as_ref().map(|keys| &keys.ohttp_keys))
+            .finish_non_exhaustive()
     }
 }
 
@@ -326,6 +462,12 @@ impl SendSession {
         event: SessionEvent,
     ) -> Result<SendSession, ReplayError<Self, SessionEvent>> {
         match (self, event) {
+            (SendSession::WithReplyKey(state), SessionEvent::Created(session_context))
+                if state.session_context.resolves_pq_keys(&session_context) =>
+                Ok(SendSession::WithReplyKey(Sender {
+                    state: WithReplyKey,
+                    session_context: *session_context,
+                })),
             (SendSession::WithReplyKey(state), SessionEvent::PostedOriginalPsbt()) =>
                 Ok(state.apply_polling_for_proposal()),
             (
@@ -379,13 +521,14 @@ pub struct WithReplyKey;
 /// the response to [`Sender<WithReplyKey>::process_response`] to advance to
 /// [`Sender<PollingForProposal>`].
 impl Sender<WithReplyKey> {
-    fn new(pj_param: PjParam, psbt_ctx: PsbtContext) -> Self {
+    fn new(pj_param: PjParam, psbt_ctx: PsbtContext, pq: Option<SenderPq>) -> Self {
         Sender {
             state: WithReplyKey,
             session_context: SessionContext {
                 pj_param,
                 psbt_ctx,
                 reply_key: HpkeKeyPair::gen_keypair().0,
+                pq,
             },
         }
     }
@@ -464,16 +607,132 @@ impl Sender<WithReplyKey> {
     }
 }
 
+/// The receiver's post-quantum keys, fetched inside the session before the Original PSBT is
+/// posted.
+///
+/// While [`Sender<WithReplyKey>::needs_pq_keys`] is true, build each request with
+/// [`Sender<WithReplyKey>::create_pq_key_request`] and pass its response to
+/// [`Sender<WithReplyKey>::process_pq_key_response`]. Each request GETs the key mailbox, until the
+/// receiver's key message is there. Once the keys are verified and persisted,
+/// [`Sender<WithReplyKey>::create_v2_post_request`] posts the Original PSBT.
+#[cfg(feature = "pq")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+impl Sender<WithReplyKey> {
+    /// Whether the receiver's post-quantum keys must still be fetched before the Original PSBT
+    /// can be posted.
+    pub fn needs_pq_keys(&self) -> bool {
+        self.session_context.pq.as_ref().is_some_and(|pq| pq.keys.is_none())
+    }
+
+    /// Construct an OHTTP encapsulated request for the next step of fetching the receiver's
+    /// post-quantum keys.
+    ///
+    /// Fails unless [`Sender<WithReplyKey>::needs_pq_keys`] is true.
+    pub fn create_pq_key_request(
+        &self,
+        ohttp_relay: impl IntoUrl,
+    ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        let ctx = &self.session_context;
+        let pq = match &ctx.pq {
+            Some(pq) if pq.keys.is_none() => pq,
+            _ => return Err(InternalCreateRequestError::NoPqKeysPending.into()),
+        };
+        if ctx.pj_param.expiration().elapsed() {
+            return Err(InternalCreateRequestError::Expired(ctx.pj_param.expiration()).into());
+        }
+        let url = ctx
+            .pj_param
+            .endpoint()
+            .join(&pq.commitment.key_mailbox_id().to_string())
+            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+        let (body, ohttp_ctx) =
+            ohttp_encapsulate(ctx.pj_param.ohttp_keys(), "GET", url.as_str(), None)
+                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        Ok((
+            Request::new_v2(&ctx.full_relay_url(ohttp_relay)?, &body),
+            OhttpResponse::new(ohttp_ctx),
+        ))
+    }
+
+    /// Process the directory's response to the request from
+    /// [`Sender<WithReplyKey>::create_pq_key_request`].
+    ///
+    /// Returns a [`MaybeFatalTransitionWithNoResults`] that, once persisted, yields:
+    /// - Progress: the receiver's keys matched the URI and are stored with the session, which
+    ///   now posts the Original PSBT. If those keys name a suite this crate doesn't implement,
+    ///   the session continues as classic BIP 77.
+    /// - Stasis: the receiver hasn't stored its key message yet; make another key request. A
+    ///   directory that withholds the key message can delay the session until it expires, never
+    ///   make it classic.
+    /// - A transient error when the directory's answer is unusable for now.
+    /// - A fatal error when the key message doesn't match the URI. The session is closed; the
+    ///   original transaction can still be broadcast.
+    pub fn process_pq_key_response(
+        self,
+        response: &[u8],
+        ohttp_ctx: OhttpResponse,
+    ) -> MaybeFatalTransitionWithNoResults<
+        SessionEvent,
+        Sender<WithReplyKey>,
+        Sender<WithReplyKey>,
+        DecapsulationError,
+    > {
+        let Some(pq) = self.session_context.pq.as_ref().filter(|pq| pq.keys.is_none()) else {
+            return MaybeFatalTransitionWithNoResults::transient(
+                InternalDecapsulationError::NoPqKeysPending.into(),
+                self,
+            );
+        };
+        let key_message = match process_get_res(response, ohttp_ctx.into_inner()) {
+            Ok(Some(key_message)) => key_message,
+            Ok(None)
+            | Err(DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::NOT_FOUND)) =>
+                return MaybeFatalTransitionWithNoResults::no_results(self),
+            Err(e) =>
+                return MaybeFatalTransitionWithNoResults::transient(
+                    InternalDecapsulationError::DirectoryResponse(e).into(),
+                    self,
+                ),
+        };
+        let pq = pq.clone();
+        let mut session_context = self.session_context;
+        session_context.pq = match crate::pq::open_key_message(&key_message, &pq.commitment) {
+            Ok(Some(keys)) => Some(SenderPq {
+                keys: Some(PqKeys {
+                    ek: keys.ek.to_vec(),
+                    ohttp_keys: PqOhttpKeys::decode(&keys.config)
+                        .expect("the key message check validated the config"),
+                }),
+                ..pq
+            }),
+            // The receiver committed to a suite this crate doesn't implement.
+            Ok(None) => None,
+            Err(e) =>
+                return MaybeFatalTransitionWithNoResults::fatal(
+                    SessionEvent::Closed(SessionOutcome::Aborted),
+                    InternalDecapsulationError::PqKeyMessage(e).into(),
+                ),
+        };
+        MaybeFatalTransitionWithNoResults::success(
+            SessionEvent::Created(Box::new(session_context.clone())),
+            Sender { state: WithReplyKey, session_context },
+        )
+    }
+}
+
 pub(crate) fn extract_request(
     session_context: &SessionContext,
     ohttp_relay: impl IntoUrl,
     body: Vec<u8>,
 ) -> Result<(Request, ClientResponse), CreateRequestError> {
-    let body = encrypt_message_a(
-        body,
-        HpkeKeyPair::from_secret_key(&session_context.reply_key).public_key(),
-        session_context.pj_param.receiver_pubkey(),
-    )
+    let reply_pk = HpkeKeyPair::from_secret_key(&session_context.reply_key).1;
+    let receiver_pk = session_context.pj_param.receiver_pubkey();
+    // A post-quantum session doesn't send Message A before it has the receiver's keys.
+    session_context.pq_keys()?;
+    let body = match &session_context.pq {
+        Some(pq) => pq.encrypt_message_a(body, &reply_pk, receiver_pk).map(|(body, _)| body),
+        None => encrypt_message_a(body, &reply_pk, receiver_pk),
+    }
     .map_err(InternalCreateRequestError::Hpke)?;
 
     let (body, ohttp_ctx) = ohttp_encapsulate(
@@ -547,11 +806,23 @@ impl Sender<PollingForProposal> {
             .expect("Could not parse url")
             .join(&mailbox.to_string())
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-        let body = encrypt_message_a(
-            Vec::new(),
-            HpkeKeyPair::from_secret_key(&self.session_context.reply_key).public_key(),
-            self.session_context.pj_param.receiver_pubkey(),
-        )
+        let reply_pk = HpkeKeyPair::from_secret_key(&self.session_context.reply_key).1;
+        let receiver_pk = self.session_context.pj_param.receiver_pubkey();
+        let body = match &self.session_context.pq {
+            // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
+            // poll looks like any other request, and its randomness must not come from the
+            // session seed, which would reuse the inner key and nonce for a different plaintext.
+            Some(pq) => crate::pq::encrypt_message_a(
+                Vec::new(),
+                &reply_pk,
+                receiver_pk,
+                pq.ek().map_err(InternalCreateRequestError::Hpke)?,
+                &mut hpke::rand_core::OsRng,
+                &mut hpke::rand_core::OsRng,
+            )
+            .map(|(message_a, _)| message_a),
+            None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
+        }
         .map_err(InternalCreateRequestError::Hpke)?;
         let ohttp_keys = self.session_context.pj_param.ohttp_keys();
         let (body, ohttp_ctx) = ohttp_encapsulate(ohttp_keys, "GET", url.as_str(), Some(&body))
@@ -604,11 +875,16 @@ impl Sender<PollingForProposal> {
                 },
         };
 
-        let body = match decrypt_message_b(
-            &body,
-            self.session_context.pj_param.receiver_pubkey().clone(),
-            &self.session_context.reply_key,
-        ) {
+        let receiver_pk = self.session_context.pj_param.receiver_pubkey().clone();
+        let reply_sk = &self.session_context.reply_key;
+        let decrypted = match &self.session_context.pq {
+            Some(pq) =>
+                pq.reply_secret(&HpkeKeyPair::from_secret_key(reply_sk).1, &receiver_pk).and_then(
+                    |secret| crate::pq::decrypt_message_b(&body, &secret, receiver_pk, reply_sk),
+                ),
+            None => decrypt_message_b(&body, receiver_pk, reply_sk),
+        };
+        let body = match decrypted {
             Ok(body) => body,
             Err(e) =>
                 return MaybeSuccessTransitionWithNoResults::fatal(
@@ -717,6 +993,7 @@ mod test {
                     payee: ScriptBuf::from(vec![0x00]),
                 },
                 reply_key: HpkeKeyPair::gen_keypair().0,
+                pq: None,
             },
         })
     }
@@ -852,6 +1129,56 @@ mod test {
             req_ctx.session_context.psbt_ctx.output_substitution,
             OutputSubstitution::Disabled
         );
+    }
+
+    /// Replay accepts a second `Created` event only as the resolution of pending post-quantum
+    /// keys: the same session with the keys filled in, or continuing classic.
+    #[test]
+    fn replay_accepts_only_resolved_pq_keys() -> Result<(), BoxError> {
+        use hpke::{Kem, Serializable};
+
+        use crate::persist::SessionPersister;
+
+        let expiration = Time::from_now(Duration::from_secs(60))?;
+        let mut pending = create_sender_context(expiration)?.session_context;
+        pending.pq = Some(SenderPq::new(Commitment([1; 32])));
+        let (_, pk) = hpke::kem::MlKem768::derive_keypair(&[2; 64]);
+        let mut config = vec![1, 0x00, 0x41];
+        config.extend_from_slice(&pk.to_bytes());
+        config.extend_from_slice(&[0, 4, 0, 1, 0, 3]);
+        let mut resolved = pending.clone();
+        resolved.pq.as_mut().expect("pending keys").keys =
+            Some(PqKeys { ek: pk.to_bytes().to_vec(), ohttp_keys: PqOhttpKeys::decode(&config)? });
+        let classic = SessionContext { pq: None, ..pending.clone() };
+
+        let replays = |events: &[&SessionContext]| {
+            let persister = InMemoryPersister::default();
+            for ctx in events {
+                persister
+                    .save_event(SessionEvent::Created(Box::new((*ctx).clone())))
+                    .expect("in memory persister save should not fail");
+            }
+            matches!(replay_event_log(&persister), Ok((SendSession::WithReplyKey(_), _)))
+        };
+        assert!(replays(&[&pending, &resolved]));
+        assert!(replays(&[&pending, &classic]));
+        assert!(!replays(&[&pending, &resolved, &resolved]), "keys already resolved");
+        assert!(!replays(&[&classic, &classic]), "classic session");
+
+        let changes: [fn(&mut SessionContext); 6] = [
+            |ctx| ctx.reply_key = HpkeKeyPair::gen_keypair().0,
+            |ctx| ctx.psbt_ctx.min_fee_rate = FeeRate::from_sat_per_kwu(1),
+            |ctx| ctx.pj_param.expiration = Time::from_now(Duration::from_secs(120)).unwrap(),
+            |ctx| ctx.pq.as_mut().unwrap().commitment = Commitment([3; 32]),
+            |ctx| ctx.pq.as_mut().unwrap().encapsulation_seed = [4; 32],
+            |ctx| ctx.pq.as_mut().unwrap().keys = None,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut changed = resolved.clone();
+            change(&mut changed);
+            assert!(!replays(&[&pending, &changed]), "change {i} was accepted");
+        }
+        Ok(())
     }
 
     #[test]

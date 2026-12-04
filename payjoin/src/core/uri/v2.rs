@@ -8,6 +8,7 @@ use bitcoin::bech32::Hrp;
 use crate::core::Url;
 use crate::hpke::HpkePublicKey;
 use crate::ohttp::OhttpKeys;
+use crate::pq::Commitment;
 use crate::time::{ParseTimeError, Time};
 use crate::uri::ShortId;
 
@@ -93,6 +94,10 @@ pub struct PjParam {
     pub(crate) expiration: Time,
     ohttp_keys: OhttpKeys,
     receiver_pubkey: HpkePublicKey,
+    /// The `PQ1…` fragment parameter as it appeared in the URI. It is decoded only by a sender
+    /// that implements the post-quantum layer; any other sender ignores it, malformed or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<String>,
 }
 
 impl PjParam {
@@ -103,7 +108,14 @@ impl PjParam {
         ohttp_keys: OhttpKeys,
         receiver_pubkey: HpkePublicKey,
     ) -> Self {
-        Self { directory, id, expiration, ohttp_keys, receiver_pubkey }
+        Self { directory, id, expiration, ohttp_keys, receiver_pubkey, pq: None }
+    }
+
+    /// Commit the URI to the receiver's post-quantum keys.
+    pub(crate) fn with_pq_commitment(self, commitment: &Commitment) -> Self {
+        let pq = crate::bech32::nochecksum::encode(pq_hrp(), &commitment.0)
+            .expect("encoding a 32-byte commitment should never fail");
+        Self { pq: Some(pq), ..self }
     }
 
     pub(super) fn parse(url: Url) -> Result<Self, PjParseError> {
@@ -127,8 +139,23 @@ impl PjParam {
         let rk = receiver_pubkey(&url).map_err(PjParseError::InvalidReceiverPubkey)?;
         let oh = ohttp(&url).map_err(PjParseError::InvalidOhttpKeys)?;
         let ex = expiration(&url).map_err(PjParseError::InvalidExp)?;
+        let pq = get_param(&url, "PQ1").ok().flatten().map(str::to_owned);
 
-        Ok(Self::new(url, id, ex, oh, rk))
+        Ok(Self { pq, ..Self::new(url, id, ex, oh, rk) })
+    }
+
+    #[cfg(feature = "pq")]
+    /// The URI's commitment to the receiver's post-quantum keys, if it has one.
+    ///
+    /// The value must be exactly the canonical encoding of 32 bytes.
+    pub(crate) fn pq_commitment(&self) -> Option<Result<Commitment, InvalidPqParam>> {
+        let raw = self.pq.as_deref()?;
+        let decoded = crate::bech32::nochecksum::decode(raw).ok().and_then(|(hrp, bytes)| {
+            let bytes: [u8; 32] = bytes.try_into().ok()?;
+            let canonical = crate::bech32::nochecksum::encode(hrp, &bytes).ok()?;
+            (hrp == pq_hrp() && canonical == raw).then_some(Commitment(bytes))
+        });
+        Some(decoded.ok_or(InvalidPqParam))
     }
 
     /// The receiver's ephemeral public key. This field is accessible outside of
@@ -145,9 +172,29 @@ impl PjParam {
         set_receiver_pubkey(&mut endpoint, &self.receiver_pubkey);
         set_ohttp(&mut endpoint, &self.ohttp_keys);
         set_expiration(&mut endpoint, &self.expiration);
+        if let Some(pq) = &self.pq {
+            set_param(&mut endpoint, pq);
+        }
         endpoint
     }
 }
+
+fn pq_hrp() -> Hrp { Hrp::parse("PQ").expect("parsing a valid HRP constant should never fail") }
+
+#[cfg(feature = "pq")]
+/// The `PQ` fragment parameter is not the encoding of a 32-byte commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InvalidPqParam;
+
+#[cfg(feature = "pq")]
+impl std::fmt::Display for InvalidPqParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the PQ fragment parameter is not a 32-byte commitment")
+    }
+}
+
+#[cfg(feature = "pq")]
+impl std::error::Error for InvalidPqParam {}
 
 #[derive(Debug)]
 pub(crate) enum ParseFragmentError {

@@ -33,6 +33,8 @@
 //!   send and receive operations.
 //! - `io`: helper functions for fetching and parsing OHTTP keys.
 //! - `directory`: type for identifying Payjoin Directory entries as defined in BIP 77.
+//! - `pq`: BIP 77's post-quantum layer (ML-KEM-768 inside the secp256k1 encryption and
+//!   inside OHTTP) in the enabled `v2` and `directory` APIs.
 //!
 //! Only the `v2` feature is enabled by default.
 //!

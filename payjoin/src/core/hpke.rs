@@ -82,6 +82,13 @@ fn ellswift_bytes_from_encapped_key(
 #[derive(Clone, PartialEq, Eq)]
 pub struct HpkeSecretKey(SecretKey);
 
+#[cfg(all(test, feature = "pq"))]
+impl HpkeSecretKey {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, HpkeError> {
+        Ok(Self(SecretKey::from_bytes(bytes)?))
+    }
+}
+
 impl fmt::Debug for HpkeSecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SecpHpkeSecretKey([REDACTED])")

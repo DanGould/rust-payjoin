@@ -1,0 +1,585 @@
+//! Test vectors for BIP 77's post-quantum layer.
+//!
+//! `generate` derives every vector from fixed inputs and checks each output by decrypting it.
+//! `bip77_pq_vectors` fails if the implementation no longer reproduces the published file
+//! byte for byte. Regenerate the file with
+//! `BIP77_PQ_VECTORS_OUT=<path> cargo test -p payjoin --lib write_bip77_pq_vectors -- --ignored`.
+
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::hex::DisplayHex;
+use hpke::kem::MlKem768;
+use hpke::rand_core::{CryptoRng, RngCore};
+use hpke::{Kem, Serializable};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::hpke::{HpkeKeyPair, HpkeSecretKey};
+
+const VECTORS: &str = include_str!("../../../tests/vectors/bip77-pq-vectors.json");
+
+/// Yields exactly the bytes it was given, so each vector names every random input it consumes.
+struct FixedRng(Vec<u8>);
+
+impl RngCore for FixedRng {
+    fn next_u32(&mut self) -> u32 { unimplemented!("only fill_bytes draws randomness here") }
+    fn next_u64(&mut self) -> u64 { unimplemented!("only fill_bytes draws randomness here") }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        assert!(dest.len() <= self.0.len(), "a vector consumed more randomness than it lists");
+        let rest = self.0.split_off(dest.len());
+        dest.copy_from_slice(&self.0);
+        self.0 = rest;
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), hpke::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for FixedRng {}
+
+impl Drop for FixedRng {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(self.0.is_empty(), "a vector lists randomness that was never consumed");
+        }
+    }
+}
+
+/// Deterministic input bytes: `SHA256("BIP77 PQ test vector" || label)`, repeated as needed.
+fn input(label: &str, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut counter = 0u8;
+    while out.len() < len {
+        let mut data = b"BIP77 PQ test vector".to_vec();
+        data.extend_from_slice(label.as_bytes());
+        data.push(counter);
+        out.extend_from_slice(sha256::Hash::hash(&data).as_byte_array());
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn hex(bytes: &[u8]) -> String { bytes.to_lower_hex_string() }
+
+fn secp_keypair(label: &str) -> (Vec<u8>, HpkeKeyPair) {
+    let sk = input(label, 32);
+    let secret_key = HpkeSecretKey::from_bytes(&sk).expect("test scalar is valid");
+    (sk, HpkeKeyPair::from_secret_key(&secret_key))
+}
+
+/// The directory's post-quantum key configuration: ML-KEM-768 DeriveKeyPair(ikm) as the key,
+/// one suite (HKDF-SHA256, ChaCha20Poly1305).
+fn pq_config(key_id: u8, ikm: &[u8]) -> Vec<u8> {
+    let (_, pk) = MlKem768::derive_keypair(ikm);
+    let mut config = vec![key_id];
+    config.extend_from_slice(&KEM_ML_KEM_768.to_be_bytes());
+    config.extend_from_slice(&pk.to_bytes());
+    config.extend_from_slice(&4u16.to_be_bytes());
+    config.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
+    config
+}
+
+/// The directory's secp256k1 key configuration, key ID 1.
+fn classic_config_for_vectors() -> Vec<u8> {
+    let (_, pk) = <hpke::kem::SecpK256HkdfSha256 as Kem>::derive_keypair(&input(
+        "directory secp256k1 ikm",
+        32,
+    ));
+    let mut c = vec![1u8, 0x00, 0x16];
+    c.extend_from_slice(&pk.to_bytes());
+    c.extend_from_slice(&4u16.to_be_bytes());
+    c.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
+    c
+}
+
+/// `config` with its suites replaced by `len` bytes: the HKDF-SHA256 with ChaCha20Poly1305 suite
+/// first, then zeros.
+fn with_suites_len(config: &[u8], len: usize) -> Vec<u8> {
+    let suites_at = config.len() - 4;
+    let mut out = config[..suites_at - 2].to_vec();
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&SUITE_HKDF_SHA256_CHACHA20POLY1305);
+    out.resize(suites_at + len, 0);
+    out
+}
+
+/// The commitment preimage for an ML-KEM-768 key.
+fn preimage(ek: &[u8], config: &[u8]) -> Vec<u8> {
+    key_message_preimage(KEM_ML_KEM_768, ek, config)
+}
+
+/// Seal arbitrary key-message plaintext under the key that `commitment` derives, to build
+/// negative cases whose AEAD layer is valid.
+fn seal_raw_key_message(commitment: &Commitment, mut plaintext: Vec<u8>) -> Vec<u8> {
+    plaintext.resize(KEY_MESSAGE_PLAINTEXT_BYTES, 0);
+    let tag = aead_seal(&commitment.key_message_key(), &[0u8; 12], &mut plaintext);
+    plaintext.extend_from_slice(&tag);
+    plaintext
+}
+
+fn key_message_error(message: &[u8], commitment: &Commitment) -> &'static str {
+    match open_key_message(message, commitment) {
+        Ok(Some(_)) => "accepted",
+        Ok(None) => "classic",
+        Err(KeyMessageError::Length(_)) => "length",
+        Err(KeyMessageError::Decryption) => "decryption",
+        Err(KeyMessageError::FieldLength) => "field_length",
+        Err(KeyMessageError::CommitmentMismatch) => "commitment_mismatch",
+        Err(KeyMessageError::InvalidEncapsulationKey) => "invalid_encapsulation_key",
+        Err(KeyMessageError::Config) => "config",
+    }
+}
+
+/// Parse a directory endpoint the way a sender parses the `pj` parameter of a BIP 21 URI.
+fn parse_endpoint(endpoint: &str) -> Option<crate::uri::v2::PjParam> {
+    use std::str::FromStr;
+    let uri =
+        format!("bitcoin:12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX?pj={}", endpoint.replace('#', "%23"));
+    let pj_uri = crate::Uri::from_str(&uri).ok()?.assume_checked().check_pj_supported().ok()?;
+    match pj_uri.extras().pj_param() {
+        crate::uri::PjParam::V2(pj_param) => Some(pj_param.clone()),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+fn generate() -> Value {
+    // Session keys.
+    let (receiver_sk, receiver) = secp_keypair("receiver key");
+    let (reply_sk, reply) = secp_keypair("reply key");
+    let mlkem_seed: [u8; MLKEM_SEED_BYTES] =
+        input("receiver ML-KEM seed", MLKEM_SEED_BYTES).try_into().unwrap();
+    let mlkem_key = MlKemSecretKey::from_seed(mlkem_seed);
+    let ek = mlkem_key.encapsulation_key();
+    let pq_key_id = 2u8;
+    let gateway_pq_ikm = input("directory ML-KEM ikm", 32);
+    let config = pq_config(pq_key_id, &gateway_pq_ikm);
+
+    // Commitment, URI parameter, key mailbox and key message.
+    let (commitment, key_message) = seal_key_message(&ek, &config).unwrap();
+    let opened = open_key_message(&key_message, &commitment).unwrap().unwrap();
+    assert_eq!((opened.ek, opened.config.clone()), (ek, config.clone()));
+    let pq_param = crate::bech32::nochecksum::encode(
+        bitcoin::bech32::Hrp::parse("PQ").unwrap(),
+        &commitment.0,
+    )
+    .unwrap();
+    let key_mailbox = commitment.key_mailbox_id();
+
+    let classic_config = classic_config_for_vectors();
+    let ohttp_keys = crate::OhttpKeys::decode(&classic_config).unwrap();
+    let expiration = crate::time::Time::from_unix_seconds(1_800_000_000).unwrap();
+    let pj_param = crate::uri::v2::PjParam::new(
+        crate::Url::parse("https://payjo.in/").unwrap(),
+        crate::uri::ShortId::from(receiver.public_key()),
+        expiration,
+        ohttp_keys,
+        receiver.public_key().clone(),
+    )
+    .with_pq_commitment(&commitment);
+    let endpoint = pj_param.endpoint().to_string();
+
+    // Message A.
+    let body_a = format!(
+        "{}\nv=2&maxadditionalfeecontribution=182&additionalfeeoutputindex=0",
+        payjoin_test_utils::ORIGINAL_PSBT
+    )
+    .into_bytes();
+    let a_outer_ikm_e = input("message A secp256k1 ikmE", 32);
+    let a_inner_ikm_e = input("message A ML-KEM ikmE", 32);
+    let (message_a, sender_secret) = encrypt_message_a(
+        body_a.clone(),
+        reply.public_key(),
+        receiver.public_key(),
+        &ek,
+        &mut FixedRng(a_outer_ikm_e.clone()),
+        &mut FixedRng(a_inner_ikm_e.clone()),
+    )
+    .unwrap();
+    let (opened_a, opened_reply_pk, receiver_secret) =
+        decrypt_message_a(&message_a, receiver.secret_key(), &mlkem_key).unwrap();
+    let receiver_secret = receiver_secret.expect("the post-quantum form opens");
+    assert_eq!(&opened_a[..body_a.len()], &body_a[..]);
+    assert_eq!(&opened_reply_pk, reply.public_key());
+    assert_eq!(receiver_secret, sender_secret);
+    let a_inner = open_message_a(&message_a, receiver.secret_key(), INFO_A_PQ).unwrap().0;
+
+    // Message B.
+    let body_b = payjoin_test_utils::PARSED_PAYJOIN_PROPOSAL.serialize();
+    let b_response_nonce = input("message B response nonce", NONCE_BYTES);
+    let b_outer_ikm_e = input("message B secp256k1 ikmE", 32);
+    let mut b_randomness = b_response_nonce.clone();
+    b_randomness.extend_from_slice(&b_outer_ikm_e);
+    let message_b = encrypt_message_b(
+        body_b.clone(),
+        &receiver_secret,
+        &receiver,
+        reply.public_key(),
+        &mut FixedRng(b_randomness),
+    )
+    .unwrap();
+    let opened_b = super::decrypt_message_b(
+        &message_b,
+        &sender_secret,
+        receiver.public_key().clone(),
+        reply.secret_key(),
+    )
+    .unwrap();
+    assert_eq!(&opened_b[..body_b.len()], &body_b[..]);
+    let (b_key, b_nonce) = receiver_secret.reply_key(&b_response_nonce.clone().try_into().unwrap());
+    let b_inner =
+        open_message_b(&message_b, receiver.public_key().clone(), reply.secret_key(), INFO_B_PQ)
+            .unwrap();
+
+    json!({
+        "description": "BIP 77 post-quantum layer test vectors. See README.md for the schema.",
+        "version": 1,
+        "inputs": {
+            "receiver_secp256k1_sk": hex(&receiver_sk),
+            "reply_secp256k1_sk": hex(&reply_sk),
+            "receiver_mlkem_seed": hex(&mlkem_seed),
+            "directory_pq_key_id": pq_key_id,
+            "directory_pq_ikm": hex(&gateway_pq_ikm),
+            "directory_classic_config": hex(&classic_config),
+            "directory_url": "https://payjo.in/",
+            "expiration_unix": 1_800_000_000u32,
+        },
+        "keys": {
+            "receiver_secp256k1_pk": hex(&receiver.public_key().to_compressed_bytes()),
+            "reply_secp256k1_pk": hex(&reply.public_key().to_compressed_bytes()),
+            "receiver_mlkem_ek": hex(&ek),
+            "directory_pq_config": hex(&config),
+        },
+        "commitment": {
+            "preimage": hex(&preimage(&ek, &config)),
+            "c": hex(&commitment.0),
+            "pq_param": pq_param,
+            "key_mailbox_id": hex(&key_mailbox.0),
+            "key_mailbox_short_id": key_mailbox.to_string(),
+            "key_message_key": hex(&commitment.key_message_key()),
+            "key_message": hex(&key_message),
+            "pj_endpoint": endpoint,
+        },
+        "message_a": {
+            "body": hex(&body_a),
+            "outer_ikm_e": hex(&a_outer_ikm_e),
+            "inner_ikm_e": hex(&a_inner_ikm_e),
+            "mlkem_ciphertext": hex(&sender_secret.mlkem_ciphertext),
+            "inner_layer": hex(&a_inner),
+            "reply_secret": hex(&sender_secret.secret),
+            "message_a": hex(&message_a),
+        },
+        "message_b": {
+            "body": hex(&body_b),
+            "response_nonce": hex(&b_response_nonce),
+            "outer_ikm_e": hex(&b_outer_ikm_e),
+            "aead_key": hex(&b_key),
+            "aead_nonce": hex(&b_nonce),
+            "inner_layer": hex(&b_inner),
+            "message_b": hex(&message_b),
+        },
+        "negative": negative_vectors(
+            &ek, &config, &commitment, &key_message, &mlkem_key, &receiver, &reply,
+            &sender_secret, &message_a, &endpoint,
+        ),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn negative_vectors(
+    ek: &[u8; EK_BYTES],
+    config: &[u8],
+    commitment: &Commitment,
+    key_message: &[u8],
+    mlkem_key: &MlKemSecretKey,
+    receiver: &HpkeKeyPair,
+    reply: &HpkeKeyPair,
+    sender_secret: &ReplySecret,
+    message_a: &[u8],
+    endpoint: &str,
+) -> Value {
+    let mut cases = Vec::new();
+
+    // `PQ` values a sender implementing the layer must reject. Other senders ignore them.
+    let valid = endpoint.split('#').nth(1).unwrap().split('-').find(|p| p.starts_with("PQ1"));
+    let valid = valid.unwrap();
+    for (name, bad) in [
+        ("pq_param_too_short", valid[..valid.len() - 1].to_string()),
+        ("pq_param_too_long", format!("{valid}Q")),
+        ("pq_param_non_canonical_padding", {
+            // The last character carries one data bit and 4 padding bits, which must be zero.
+            const CHARSET: &str = "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L";
+            let last = CHARSET.find(valid.chars().last().unwrap()).unwrap();
+            let mut s = valid[..valid.len() - 1].to_string();
+            s.push(CHARSET.as_bytes()[last | 1] as char);
+            s
+        }),
+        ("pq_param_non_bech32_char", format!("{}B", &valid[..valid.len() - 1])),
+    ] {
+        let uri = endpoint.replace(valid, &bad);
+        let parsed = parse_endpoint(&uri)
+            .expect("an invalid PQ value does not make the URI invalid for other senders");
+        assert!(matches!(parsed.pq_commitment(), Some(Err(_))), "{name}");
+        cases.push(json!({"name": name, "kind": "pq_param", "pj_endpoint": uri,
+            "expected": "reject_pq"}));
+    }
+
+    // An unknown fragment parameter is ignored by every sender.
+    let unknown = endpoint.replace("-RK1", "-QX1QQQQ-RK1");
+    let parsed = parse_endpoint(&unknown).expect("unknown parameters are ignored");
+    assert_eq!(parsed.pq_commitment(), Some(Ok(*commitment)));
+    assert_eq!(parsed.receiver_pubkey(), receiver.public_key());
+    cases.push(json!({"name": "unknown_fragment_parameter", "kind": "pq_param",
+        "pj_endpoint": unknown, "expected": "accept"}));
+
+    let mut key_message_case = |name: &str, c: &Commitment, message: Vec<u8>, expected: &str| {
+        assert_eq!(key_message_error(&message, c), expected, "{name}");
+        cases.push(json!({"name": name, "kind": "key_message", "c": hex(&c.0),
+            "key_message": hex(&message), "expected": expected}));
+    };
+
+    let other_commitment = Commitment(input("unrelated commitment", 32).try_into().unwrap());
+    key_message_case(
+        "key_message_wrong_key",
+        &other_commitment,
+        key_message.to_vec(),
+        "decryption",
+    );
+    let mut tampered = key_message.to_vec();
+    tampered[100] ^= 1;
+    key_message_case("key_message_tampered", commitment, tampered, "decryption");
+    key_message_case(
+        "key_message_truncated",
+        commitment,
+        key_message[..key_message.len() - 1].to_vec(),
+        "length",
+    );
+
+    let mut flipped_ek = *ek;
+    flipped_ek[0] ^= 1;
+    key_message_case(
+        "commitment_mismatch_ek",
+        commitment,
+        seal_raw_key_message(commitment, preimage(&flipped_ek, config)),
+        "commitment_mismatch",
+    );
+    let mut flipped_config = config.to_vec();
+    flipped_config[10] ^= 1;
+    key_message_case(
+        "commitment_mismatch_config",
+        commitment,
+        seal_raw_key_message(commitment, preimage(ek, &flipped_config)),
+        "commitment_mismatch",
+    );
+    // The config length one short: the parsed config drops its last byte and no longer hashes
+    // to `C`.
+    let config_len_at = 2 + 2 + EK_BYTES;
+    let mut short_len = preimage(ek, config);
+    short_len[config_len_at..config_len_at + 2]
+        .copy_from_slice(&(config.len() as u16 - 1).to_be_bytes());
+    key_message_case(
+        "commitment_mismatch_len",
+        commitment,
+        seal_raw_key_message(commitment, short_len),
+        "commitment_mismatch",
+    );
+
+    // Lengths are checked against the message before `C`.
+    let mut ek_len_too_large = KEM_ML_KEM_768.to_be_bytes().to_vec();
+    ek_len_too_large.extend_from_slice(&((KEY_MESSAGE_PLAINTEXT_BYTES - 3) as u16).to_be_bytes());
+    key_message_case(
+        "ek_len_too_large",
+        commitment,
+        seal_raw_key_message(commitment, ek_len_too_large),
+        "field_length",
+    );
+    let mut len_too_large = preimage(ek, &[]);
+    len_too_large.truncate(config_len_at);
+    len_too_large.extend_from_slice(
+        &((KEY_MESSAGE_PLAINTEXT_BYTES - config_len_at - 1) as u16).to_be_bytes(),
+    );
+    key_message_case(
+        "config_len_too_large",
+        commitment,
+        seal_raw_key_message(commitment, len_too_large),
+        "field_length",
+    );
+    // The largest config length that fits: the length check passes and the hash check fails.
+    let mut len_max = preimage(ek, &[]);
+    len_max.truncate(config_len_at);
+    len_max.extend_from_slice(
+        &((KEY_MESSAGE_PLAINTEXT_BYTES - config_len_at - 2) as u16).to_be_bytes(),
+    );
+    key_message_case(
+        "config_len_max",
+        commitment,
+        seal_raw_key_message(commitment, len_max),
+        "commitment_mismatch",
+    );
+
+    // The hash matches, so the receiver chose these keys. Suites this implementation doesn't
+    // know make the session classic; malformed keys of a known suite are rejected.
+    let mut keyed = |name: &str, preimage: Vec<u8>, expected: &str| {
+        let c = Commitment::of(&preimage);
+        let message = seal_raw_key_message(&c, preimage);
+        assert_eq!(key_message_error(&message, &c), expected, "{name}");
+        cases.push(json!({"name": name, "kind": "key_message", "c": hex(&c.0),
+            "key_message": hex(&message), "expected": expected}));
+    };
+    // A KEM ID no implementation assigns yet, with a key of another size.
+    keyed(
+        "kem_id_unknown",
+        key_message_preimage(0xfff0, &input("unknown KEM encapsulation key", 1568), config),
+        "classic",
+    );
+    let mut classic_kem = config.to_vec();
+    classic_kem[1..3].copy_from_slice(&0x0016u16.to_be_bytes());
+    keyed("config_kem_unsupported", preimage(ek, &classic_kem), "classic");
+    keyed(
+        "ek_len_not_mlkem768",
+        preimage(&ek[..EK_BYTES - 1], config),
+        "invalid_encapsulation_key",
+    );
+    keyed("config_empty", preimage(ek, &[]), "config");
+    // Just a key ID and a KEM ID: too short for an ML-KEM-768 config, but another KEM's config
+    // is the receiver's choice, so the session is classic.
+    keyed("config_header_only_other_kem", preimage(ek, &[2, 0x00, 0x16]), "classic");
+    let mut aes_suite = config.to_vec();
+    let n = aes_suite.len();
+    aes_suite[n - 2..].copy_from_slice(&0x0001u16.to_be_bytes());
+    keyed("config_without_chacha20poly1305", preimage(ek, &aes_suite), "config");
+    // Cut inside the suites length field.
+    keyed("config_truncated", preimage(ek, &config[..config.len() - 5]), "config");
+    // A suites length that isn't a whole number of (KDF, AEAD) pairs.
+    let mut odd_suites = config.to_vec();
+    let n = odd_suites.len();
+    odd_suites[n - 6..n - 4].copy_from_slice(&6u16.to_be_bytes());
+    odd_suites.extend_from_slice(&[0, 0]);
+    keyed("config_suites_len_not_multiple_of_4", preimage(ek, &odd_suites), "config");
+    // Exactly as long as a key message allows (`1190 + len = 7152`), so only the suites fail.
+    keyed("config_max_len_bad_suites", preimage(ek, &with_suites_len(config, 4773)), "config");
+    // FIPS 203 §7.2: every 12-bit coefficient of `ek` must be below q = 3329. Setting the first
+    // coefficient to 0xFFF breaks that.
+    let mut bad_ek = *ek;
+    bad_ek[0] = 0xFF;
+    bad_ek[1] |= 0x0F;
+    keyed("ek_fails_modulus_check", preimage(&bad_ek, config), "invalid_encapsulation_key");
+
+    // A post-quantum outer layer around an inner layer that doesn't open: rejected, never
+    // retried as classic.
+    let mut inner = open_message_a(message_a, receiver.secret_key(), INFO_A_PQ).unwrap().0;
+    inner[MLKEM_CT_BYTES + 5] ^= 1;
+    let outer_ikm_e = input("negative message A secp256k1 ikmE", 32);
+    let bad_a = seal_message_a(
+        &inner,
+        reply.public_key(),
+        receiver.public_key(),
+        INFO_A_PQ,
+        &mut FixedRng(outer_ikm_e.clone()),
+    )
+    .unwrap();
+    assert!(decrypt_message_a(&bad_a, receiver.secret_key(), mlkem_key).is_err());
+    cases.push(json!({"name": "message_a_pq_outer_bad_inner", "kind": "message_a",
+        "outer_ikm_e": hex(&outer_ikm_e), "inner_layer": hex(&inner),
+        "message_a": hex(&bad_a), "expected": "reject"}));
+
+    // A classic Message B in reply to a post-quantum Message A.
+    let body = b"classic reply".to_vec();
+    let b_ikm_e = input("negative classic message B secp256k1 ikmE", 32);
+    let mut padded = body.clone();
+    padded.resize(PADDED_PLAINTEXT_B_LENGTH, 0);
+    let classic_b = seal_message_b(
+        &padded,
+        receiver,
+        reply.public_key(),
+        crate::hpke::INFO_B,
+        &mut FixedRng(b_ikm_e.clone()),
+    )
+    .unwrap();
+    assert!(crate::hpke::decrypt_message_b(
+        &classic_b,
+        receiver.public_key().clone(),
+        reply.secret_key()
+    )
+    .is_ok());
+    assert!(super::decrypt_message_b(
+        &classic_b,
+        sender_secret,
+        receiver.public_key().clone(),
+        reply.secret_key()
+    )
+    .is_err());
+    cases.push(json!({"name": "classic_message_b_after_pq_a", "kind": "message_b",
+        "body": hex(&body), "outer_ikm_e": hex(&b_ikm_e), "message_b": hex(&classic_b),
+        "expected": "reject"}));
+
+    // A post-quantum outer layer whose inner layer is too short to hold a nonce and a tag.
+    let short_inner = vec![0u8; NONCE_BYTES + POLY1305_TAG_SIZE - 8];
+    let b_ikm_e = input("negative short message B secp256k1 ikmE", 32);
+    let short_b = seal_message_b(
+        &short_inner,
+        receiver,
+        reply.public_key(),
+        INFO_B_PQ,
+        &mut FixedRng(b_ikm_e.clone()),
+    )
+    .unwrap();
+    assert!(super::decrypt_message_b(
+        &short_b,
+        sender_secret,
+        receiver.public_key().clone(),
+        reply.secret_key()
+    )
+    .is_err());
+    cases.push(json!({"name": "message_b_inner_too_short", "kind": "message_b",
+        "inner_layer": hex(&short_inner), "outer_ikm_e": hex(&b_ikm_e),
+        "message_b": hex(&short_b), "expected": "reject"}));
+
+    // Key configuration lists that offer no usable post-quantum configuration: what a directory
+    // without post-quantum OHTTP serves for `?config_list`, and a list whose only ML-KEM
+    // configuration is too long to fit a key message.
+    let classic_only = classic_config_for_vectors();
+    let mut huge = config.to_vec();
+    let n = huge.len();
+    let suites_len = 6000u16;
+    huge[n - 6..n - 4].copy_from_slice(&suites_len.to_be_bytes());
+    // The original suite stays first; the rest of the suites are zero.
+    huge.resize(n - 4 + suites_len as usize, 0);
+    let mut huge_list = (huge.len() as u16).to_be_bytes().to_vec();
+    huge_list.extend_from_slice(&huge);
+    let list_of = |config: &[u8]| {
+        let mut list = (config.len() as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(config);
+        list
+    };
+    for (name, list, expected) in [
+        ("config_list_bare_classic_config", classic_only, "no_pq"),
+        ("config_list_oversized_config", huge_list, "no_pq"),
+        // The largest config with whole suites that fits a key message, and the next size up.
+        ("config_list_largest_config", list_of(&with_suites_len(config, 4772)), "pq"),
+        ("config_list_config_too_long_by_4", list_of(&with_suites_len(config, 4776)), "no_pq"),
+    ] {
+        let offered = crate::ohttp::PqOhttpKeys::from_config_list(&list).is_some();
+        assert_eq!(offered, expected == "pq", "{name}");
+        cases.push(json!({"name": name, "kind": "config_list", "config_list": hex(&list),
+            "expected": expected}));
+    }
+
+    Value::Array(cases)
+}
+
+#[test]
+fn bip77_pq_vectors() {
+    let published: Value = serde_json::from_str(VECTORS).expect("vectors file is JSON");
+    assert_eq!(generate(), published, "the implementation no longer matches the vectors");
+}
+
+#[test]
+#[ignore = "writes the vectors file"]
+fn write_bip77_pq_vectors() {
+    let path = std::env::var("BIP77_PQ_VECTORS_OUT").expect("set BIP77_PQ_VECTORS_OUT");
+    let mut out = serde_json::to_string_pretty(&generate()).unwrap();
+    out.push('\n');
+    std::fs::write(path, out).unwrap();
+}

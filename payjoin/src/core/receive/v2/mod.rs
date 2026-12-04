@@ -52,7 +52,7 @@ use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
     ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse,
+    OhttpResponse, PqOhttpKeys,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -60,6 +60,7 @@ use crate::persist::{
     MaybeTerminalSuccessTransition, MaybeTerminalTransition, MaybeTransientTransition,
     NextStateTransition, TerminalTransition,
 };
+use crate::pq::{Commitment, MlKemSecretKey, ReplySecret};
 use crate::receive::{
     mark_checklist, parse_payload, ChecklistItem, InputOwnership, InputPair, InputSeenBefore,
     MarkedChecklistItem, OriginalPayload, OutputOwnership, PsbtContext,
@@ -86,6 +87,24 @@ pub struct SessionContext {
     receiver_key: HpkeKeyPair,
     reply_key: Option<HpkePublicKey>,
     max_fee_rate: FeeRate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq: Option<ReceiverPq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_reply: Option<ReplySecret>,
+}
+
+/// The post-quantum keys a receiver committed its Payjoin URI to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReceiverPq {
+    mlkem_key: MlKemSecretKey,
+    ohttp_keys: PqOhttpKeys,
+}
+
+impl ReceiverPq {
+    fn key_message(&self) -> (Commitment, Vec<u8>) {
+        crate::pq::seal_key_message(&self.mlkem_key.encapsulation_key(), &self.ohttp_keys.encode())
+            .expect("a validated key configuration fits the key message")
+    }
 }
 
 impl SessionContext {
@@ -113,6 +132,25 @@ impl SessionContext {
     // typestate machinery
     pub(crate) fn reply_mailbox_id(&self) -> ShortId {
         ShortId::from(self.reply_key.as_ref().unwrap_or(self.receiver_key.public_key()))
+    }
+
+    /// Encrypt a reply to the sender's reply key, in the post-quantum form when the sender's
+    /// Message A was post-quantum.
+    fn encrypt_reply(
+        &self,
+        body: Vec<u8>,
+        reply_key: &HpkePublicKey,
+    ) -> Result<Vec<u8>, crate::hpke::HpkeError> {
+        match &self.pq_reply {
+            Some(pq_reply) => crate::pq::encrypt_message_b(
+                body,
+                pq_reply,
+                &self.receiver_key,
+                reply_key,
+                &mut hpke::rand_core::OsRng,
+            ),
+            None => encrypt_message_b(body, &self.receiver_key, reply_key),
+        }
     }
 }
 
@@ -836,6 +874,8 @@ impl ReceiverBuilder {
             amount: None,
             reply_key: None,
             max_fee_rate: FeeRate::BROADCAST_MIN,
+            pq: None,
+            pq_reply: None,
         };
         Ok(Self(session_context))
     }
@@ -855,6 +895,23 @@ impl ReceiverBuilder {
     /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
     pub fn with_max_fee_rate(self, max_fee_rate: FeeRate) -> Self {
         Self(SessionContext { max_fee_rate, ..self.0 })
+    }
+
+    /// Offer BIP 77's post-quantum layer in this session, committing the Payjoin URI to a fresh
+    /// ML-KEM-768 key and to the directory's post-quantum OHTTP key configuration.
+    ///
+    /// Before sharing the URI from [`Receiver<Initialized>::pj_uri`], post the key message with
+    /// [`Receiver<Initialized>::create_pq_key_request`] and wait for
+    /// [`Receiver<Initialized>::process_pq_key_response`] to succeed: a sender that finds no key
+    /// message can't complete the session.
+    ///
+    /// Obtain `pq_ohttp_keys` with [`PqOhttpKeys::from_config_list`]. If the directory offers
+    /// none, leave this unset and the session stays classic.
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn with_post_quantum(self, pq_ohttp_keys: PqOhttpKeys) -> Self {
+        let pq = ReceiverPq { mlkem_key: MlKemSecretKey::generate(), ohttp_keys: pq_ohttp_keys };
+        Self(SessionContext { pq: Some(pq), ..self.0 })
     }
 
     pub fn build(self) -> NextStateTransition<SessionEvent, Receiver<Initialized>> {
@@ -939,8 +996,12 @@ impl Receiver<Initialized> {
                     reply_key: reply_key.clone(),
                 },
                 Receiver {
+                    session_context: SessionContext {
+                        reply_key,
+                        pq_reply: proposal.pq_reply.clone(),
+                        ..current_state.session_context
+                    },
                     state: UncheckedOriginalPayload { original: proposal },
-                    session_context: SessionContext { reply_key, ..current_state.session_context },
                 },
             )
         } else {
@@ -992,12 +1053,16 @@ impl Receiver<Initialized> {
         self,
         response: Vec<u8>,
     ) -> Result<(OriginalPayload, HpkePublicKey), ProtocolError> {
-        let (payload_bytes, reply_key) =
-            decrypt_message_a(&response, self.session_context.receiver_key.secret_key())
-                .map_err(|e| ProtocolError::V2(InternalSessionError::Hpke(e).into()))?;
+        let receiver_sk = self.session_context.receiver_key.secret_key();
+        let (payload_bytes, reply_key, pq_reply) = match &self.session_context.pq {
+            Some(pq) => crate::pq::decrypt_message_a(&response, receiver_sk, &pq.mlkem_key),
+            None => decrypt_message_a(&response, receiver_sk).map(|(body, key)| (body, key, None)),
+        }
+        .map_err(|e| ProtocolError::V2(InternalSessionError::Hpke(e).into()))?;
         let payload = std::str::from_utf8(&payload_bytes)
             .map_err(|e| ProtocolError::OriginalPayload(InternalPayloadError::Utf8(e).into()))?;
-        self.unchecked_from_payload(payload).map(|p| (p, reply_key))
+        self.unchecked_from_payload(payload)
+            .map(|original| (OriginalPayload { pq_reply, ..original }, reply_key))
     }
 
     fn unchecked_from_payload(self, payload: &str) -> Result<OriginalPayload, ProtocolError> {
@@ -1019,7 +1084,7 @@ impl Receiver<Initialized> {
             params.output_substitution = OutputSubstitution::Disabled;
         }
 
-        let inner = OriginalPayload { psbt, params };
+        let inner = OriginalPayload::new(psbt, params);
         Ok(inner)
     }
 
@@ -1028,14 +1093,59 @@ impl Receiver<Initialized> {
         pj_uri(&self.session_context, OutputSubstitution::Disabled)
     }
 
+    /// Construct an OHTTP encapsulated POST request that stores the post-quantum key message at
+    /// the directory.
+    ///
+    /// Fails unless the session was built with [`ReceiverBuilder::with_post_quantum`]. The key
+    /// message is the same every time, so posting it again after a restart is harmless.
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn create_pq_key_request(
+        &self,
+        ohttp_relay: impl IntoUrl,
+    ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        let session_context = &self.session_context;
+        if session_context.expiration.elapsed() {
+            return Err(InternalCreateRequestError::Expired(session_context.expiration).into());
+        }
+        let pq = session_context.pq.as_ref().ok_or(InternalCreateRequestError::NotPostQuantum)?;
+        let (commitment, key_message) = pq.key_message();
+        let target = mailbox_endpoint(&session_context.directory, &commitment.key_mailbox_id());
+        let (body, ctx) = ohttp_encapsulate(
+            &session_context.ohttp_keys,
+            "POST",
+            target.as_str(),
+            Some(&key_message),
+        )?;
+        let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
+        Ok((req, OhttpResponse::new(ctx)))
+    }
+
+    /// Process the directory's response to the key message request. Share the Payjoin URI only
+    /// after this succeeds.
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn process_pq_key_response(
+        &self,
+        res: &[u8],
+        ohttp_context: OhttpResponse,
+    ) -> Result<(), SessionError> {
+        process_post_res(res, ohttp_context.into_inner())
+            .map_err(|e| InternalSessionError::DirectoryResponse(e).into())
+    }
+
     pub(crate) fn apply_retrieved_original_payload(
         self,
         event: OriginalPayload,
         reply_key: Option<HpkePublicKey>,
     ) -> ReceiveSession {
         let new_state = Receiver {
+            session_context: SessionContext {
+                reply_key,
+                pq_reply: event.pq_reply.clone(),
+                ..self.session_context
+            },
             state: UncheckedOriginalPayload { original: event },
-            session_context: SessionContext { reply_key, ..self.session_context },
         };
 
         ReceiveSession::UncheckedOriginalPayload(new_state)
@@ -1920,7 +2030,7 @@ impl Receiver<PayjoinProposal> {
             let payjoin_bytes = self.psbt().serialize();
             let sender_mailbox = ShortId::from(e);
             target_resource = mailbox_endpoint(&self.session_context.directory, &sender_mailbox);
-            body = encrypt_message_b(payjoin_bytes, &self.session_context.receiver_key, e)?;
+            body = self.session_context.encrypt_reply(payjoin_bytes, e)?;
             method = "POST";
         } else {
             // Prepare v2 wrapped and backwards-compatible v1 payload
@@ -2038,11 +2148,8 @@ impl Receiver<HasReplyableError> {
             mailbox_endpoint(&session_context.directory, &session_context.reply_mailbox_id());
         let body = {
             if let Some(reply_key) = &session_context.reply_key {
-                encrypt_message_b(
-                    self.error_reply.to_json().to_string().into_bytes(),
-                    &session_context.receiver_key,
-                    reply_key,
-                )?
+                session_context
+                    .encrypt_reply(self.error_reply.to_json().to_string().into_bytes(), reply_key)?
             } else {
                 // Post a generic unavailable error message in the case where we don't have a reply key
                 let err =
@@ -2213,13 +2320,17 @@ pub(crate) fn pj_uri(
     output_substitution: OutputSubstitution,
 ) -> crate::PjUri {
     use crate::uri::PayjoinExtras;
-    let pj_param = crate::uri::PjParam::V2(crate::uri::v2::PjParam::new(
+    let mut pj_param = crate::uri::v2::PjParam::new(
         session_context.directory.clone(),
         session_context.proposal_mailbox_id(),
         session_context.expiration,
         session_context.ohttp_keys.clone(),
         session_context.receiver_key.public_key().clone(),
-    ));
+    );
+    if let Some(pq) = &session_context.pq {
+        pj_param = pj_param.with_pq_commitment(&pq.key_message().0);
+    }
+    let pj_param = crate::uri::PjParam::V2(pj_param);
     let extras = PayjoinExtras { pj_param, output_substitution };
     let mut uri = crate::uri::PjUri::from_extras(session_context.address.clone(), extras);
     if let Some(amount) = session_context.amount {
@@ -2261,22 +2372,22 @@ pub mod test {
         reply_key: None,
         amount: None,
         max_fee_rate: FeeRate::BROADCAST_MIN,
+        pq: None,
+        pq_reply: None,
     });
 
     pub(crate) fn unchecked_proposal_v2_from_test_vector() -> UncheckedOriginalPayload {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::Two])
             .expect("Test utils query params should not fail");
         UncheckedOriginalPayload {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
+            original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params),
         }
     }
 
     pub(crate) fn maybe_inputs_owned_v2_from_test_vector() -> MaybeInputsOwned {
         let params = Params::from_query_str(QUERY_PARAMS, &[Version::Two])
             .expect("Test utils query params should not fail");
-        MaybeInputsOwned {
-            original: OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params },
-        }
+        MaybeInputsOwned { original: OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), params) }
     }
 
     pub(crate) fn mock_err() -> JsonReply {
@@ -3597,8 +3708,7 @@ pub mod test {
 
     #[test]
     fn cancel_unchecked_original_payload_closes_session() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let persister = InMemoryPersister::<SessionEvent>::default();
         receiver(UncheckedOriginalPayload { original })
             .cancel()
@@ -3610,8 +3720,7 @@ pub mod test {
 
     #[test]
     fn cancel_has_fallback_enters_pending_fallback() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let expected_tx = PARSED_ORIGINAL_PSBT.clone().extract_tx_unchecked_fee_rate();
         let persister = InMemoryPersister::<SessionEvent>::default();
         let pending_fallback = receiver(MaybeInputsOwned { original })
@@ -3655,8 +3764,7 @@ pub mod test {
 
     #[test]
     fn replaying_cancel_event_sequences_reaches_expected_states() {
-        let original =
-            OriginalPayload { psbt: PARSED_ORIGINAL_PSBT.clone(), params: Params::default() };
+        let original = OriginalPayload::new(PARSED_ORIGINAL_PSBT.clone(), Params::default());
         let expected_tx = PARSED_ORIGINAL_PSBT.clone().extract_tx_unchecked_fee_rate();
         let replyable_error = mock_err();
 
