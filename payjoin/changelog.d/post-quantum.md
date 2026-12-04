@@ -18,3 +18,6 @@
   call it ignore the URI's `PQ` parameter, and receivers keep accepting
   classic messages. Adds `PqOhttpKeys` and
   `Sender<WithReplyKey>::needs_pq_keys`.
+- Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
+  `directory::PQ_ENCAPSULATED_RESPONSE_BYTES` with `pq`, the sizes of a
+  nested post-quantum OHTTP request and response.

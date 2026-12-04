@@ -332,7 +332,8 @@ async fn init_directory(
     let db = crate::db::MetricsDb::new(crate::db::DbServiceAdapter::new(files_db), metrics.clone());
 
     let ohttp_keys_dir = config.storage_dir.join("ohttp-keys");
-    let ohttp_config = init_ohttp_config(&ohttp_keys_dir)?;
+    let ohttp_config = init_ohttp_config(&ohttp_keys_dir, config.mailbox_ttl)?;
+    let retired_pq_keys = ohttp_config.retired_pq_deadlines(config.mailbox_ttl);
 
     let v1 = if config.v1.is_some() {
         #[cfg(feature = "access-control")]
@@ -343,7 +344,9 @@ async fn init_directory(
     } else {
         None
     };
-    Ok(crate::directory::Service::new(db, ohttp_config.into(), sentinel_tag, v1))
+    Ok(crate::directory::Service::new(db, ohttp_config.into(), sentinel_tag, v1)
+        .with_retired_pq_keys(retired_pq_keys)
+        .with_metrics(metrics.clone()))
 }
 
 #[cfg(feature = "access-control")]
@@ -442,9 +445,10 @@ async fn load_address_cache(
 
 fn init_ohttp_config(
     ohttp_keys_dir: &std::path::Path,
+    retention: std::time::Duration,
 ) -> anyhow::Result<crate::key_config::ServerKeyConfig> {
     std::fs::create_dir_all(ohttp_keys_dir)?;
-    match crate::key_config::read_server_config(ohttp_keys_dir) {
+    match crate::key_config::read_server_config_with_retention(ohttp_keys_dir, Some(retention)) {
         Ok(config) => Ok(config),
         Err(_) => {
             let config = crate::key_config::gen_ohttp_server_config()?;

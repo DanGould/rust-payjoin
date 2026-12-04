@@ -59,7 +59,7 @@ hyper-util = { version = "0.1.18", features = [
 ] }
 ipnet = { version = "2.9", optional = true }
 maxminddb = { version = "0.27", optional = true }
-ohttp = { package = "bitcoin-ohttp", version = "0.7.0" }
+ohttp = { package = "bitcoin-ohttp", version = "0.7.0", features = ["mlkem"] }
 opentelemetry = "0.32"
 opentelemetry-http = { version = "0.32", features = ["hyper"], optional = true }
 opentelemetry-otlp = { version = "0.32", optional = true, default-features = false, features = [
@@ -68,6 +68,7 @@ opentelemetry-otlp = { version = "0.32", optional = true, default-features = fal
 opentelemetry_sdk = "0.32"
 payjoin = { version = "1.3.0", features = [
   "directory",
+  "pq",
 ], default-features = false }
 psm = "=0.1.24"
 rand = "0.8"

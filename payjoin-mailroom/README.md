@@ -11,6 +11,8 @@ Note that this binary is under active development and thus the CLI and configura
 
 payjoin-mailroom reads configuration from `config.toml` (or the path given with `--config`). Every setting can also be supplied via environment variables prefixed with `PJ_`, using double underscores for nesting (e.g., `PJ_TELEMETRY__ENDPOINT`).
 
+The directory serves BIP 77's post-quantum OHTTP: an ML-KEM-768 key configuration, stored as `<key id>.ikm` next to the secp256k1 one, listed at `/.well-known/ohttp-gateway?config_list` and accepted only nested inside a request to the secp256k1 key.
+
 Logs go to stdout. `log_format = "text"`, the default, writes one readable line per event; `log_format = "json"` writes one JSON object per line for log collectors. `RUST_LOG` filters either.
 
 ## Usage
@@ -57,15 +59,17 @@ file descriptor count and soft limit: the local view of connection pressure.
 
 ### What leaves the operator boundary
 
-Four integers a week. Each covers the most recently completed
+Six integers a week. Each covers the most recently completed
 Monday-to-Monday UTC week:
 
-| Gauge                           | Meaning                                                |
-| ------------------------------- | ------------------------------------------------------ |
-| `http_requests_weekly`          | HTTP requests completed                                |
-| `http_requests_started_weekly`  | HTTP requests started                                  |
-| `db_entries_weekly`             | mailbox entries written                                |
-| `bootstrap_tunnel_sheds_weekly` | OHTTP bootstrap tunnels refused at the concurrency cap |
+| Gauge                           | Meaning                                                  |
+| ------------------------------- | -------------------------------------------------------- |
+| `http_requests_weekly`          | HTTP requests completed                                  |
+| `http_requests_started_weekly`  | HTTP requests started                                    |
+| `db_entries_weekly`             | mailbox entries written                                  |
+| `bootstrap_tunnel_sheds_weekly` | OHTTP bootstrap tunnels refused at the concurrency cap   |
+| `ohttp_classic_requests_weekly` | mailbox requests over classic OHTTP                      |
+| `ohttp_nested_requests_weekly`  | mailbox requests over nested post-quantum OHTTP (BIP 77) |
 
 The rules, each pinned by a unit test in `src/metrics.rs` or `src/telemetry.rs`:
 
@@ -109,8 +113,8 @@ stack's default retention.
 
 ### Restarts and outages
 
-The four counters are kept in `weekly_counts.txt` under `storage_dir`:
-eight integers, the current and previous week's count of each counter,
+The six counters are kept in `weekly_counts.txt` under `storage_dir`:
+twelve integers, the current and previous week's count of each counter,
 keyed by week. The file is written on every hourly export and on SIGINT
 or SIGTERM, and loaded at boot, so a redeploy keeps the week. Deleting it
 loses only those two weeks. Two processes sharing a `storage_dir` cannot

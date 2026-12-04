@@ -16,11 +16,14 @@ pub(crate) const ACTIVE_TUNNELS: &str = "bootstrap_active_tunnels";
 pub(crate) const TUNNEL_SHEDS: &str = "bootstrap_tunnel_shed_total";
 pub(crate) const HTTP_REQUESTS_TOTAL: &str = "http_requests_total";
 pub(crate) const DB_ENTRIES: &str = "db_entries_total";
+pub(crate) const OHTTP_REQUESTS: &str = "ohttp_requests_total";
 
 pub(crate) const HTTP_REQUESTS_WEEKLY: &str = "http_requests_weekly";
 pub(crate) const HTTP_REQUESTS_STARTED_WEEKLY: &str = "http_requests_started_weekly";
 pub(crate) const DB_ENTRIES_WEEKLY: &str = "db_entries_weekly";
 pub(crate) const TUNNEL_SHEDS_WEEKLY: &str = "bootstrap_tunnel_sheds_weekly";
+pub(crate) const OHTTP_CLASSIC_WEEKLY: &str = "ohttp_classic_requests_weekly";
+pub(crate) const OHTTP_NESTED_WEEKLY: &str = "ohttp_nested_requests_weekly";
 
 /// A coarse, settled-window gauge and the weekly buckets it reports.
 struct ExportGauge {
@@ -31,7 +34,7 @@ struct ExportGauge {
 
 /// The entire export surface. Every other instrument stays in-process; only
 /// these gauges leave the operator boundary.
-const EXPORT_GAUGES: [ExportGauge; 4] = [
+const EXPORT_GAUGES: [ExportGauge; 6] = [
     ExportGauge {
         name: HTTP_REQUESTS_WEEKLY,
         description: "Completed HTTP requests in the last settled UTC reporting week",
@@ -51,6 +54,17 @@ const EXPORT_GAUGES: [ExportGauge; 4] = [
         name: TUNNEL_SHEDS_WEEKLY,
         description: "OHTTP bootstrap tunnels shed in the last settled UTC reporting week",
         buckets: |windows| &windows.tunnel_sheds,
+    },
+    ExportGauge {
+        name: OHTTP_CLASSIC_WEEKLY,
+        description: "Mailbox requests over classic OHTTP in the last settled UTC reporting week",
+        buckets: |windows| &windows.ohttp_classic,
+    },
+    ExportGauge {
+        name: OHTTP_NESTED_WEEKLY,
+        description:
+            "Mailbox requests over nested post-quantum OHTTP in the last settled UTC reporting week",
+        buckets: |windows| &windows.ohttp_nested,
     },
 ];
 
@@ -131,6 +145,8 @@ struct ExportWindows {
     http_requests_started: WeeklyBuckets,
     db_entries: WeeklyBuckets,
     tunnel_sheds: WeeklyBuckets,
+    ohttp_classic: WeeklyBuckets,
+    ohttp_nested: WeeklyBuckets,
 }
 
 /// Name of the bucket file under the storage directory.
@@ -141,21 +157,25 @@ pub const WEEKLY_COUNTS_FILE: &str = "weekly_counts.txt";
 const WEEKLY_COUNTS_HEADER: &str = "weekly_counts v1";
 
 impl ExportWindows {
-    fn buckets(&self) -> [(&'static str, &WeeklyBuckets); 4] {
+    fn buckets(&self) -> [(&'static str, &WeeklyBuckets); 6] {
         [
             ("http_requests", &self.http_requests),
             ("http_requests_started", &self.http_requests_started),
             ("db_entries", &self.db_entries),
             ("tunnel_sheds", &self.tunnel_sheds),
+            ("ohttp_classic_requests", &self.ohttp_classic),
+            ("ohttp_nested_requests", &self.ohttp_nested),
         ]
     }
 
-    fn buckets_mut(&mut self) -> [(&'static str, &mut WeeklyBuckets); 4] {
+    fn buckets_mut(&mut self) -> [(&'static str, &mut WeeklyBuckets); 6] {
         [
             ("http_requests", &mut self.http_requests),
             ("http_requests_started", &mut self.http_requests_started),
             ("db_entries", &mut self.db_entries),
             ("tunnel_sheds", &mut self.tunnel_sheds),
+            ("ohttp_classic_requests", &mut self.ohttp_classic),
+            ("ohttp_nested_requests", &mut self.ohttp_nested),
         ]
     }
 
@@ -288,6 +308,9 @@ pub struct MetricsService {
     tunnel_sheds_total: Counter<u64>,
     /// Total v1/v2 mailbox entries written, labelled by `version`
     db_entries_total: Counter<u64>,
+    /// Total mailbox requests the OHTTP gateway decapsulated, labelled by `layer`: `classic` for
+    /// one secp256k1 layer, `nested` for BIP 77's post-quantum layer inside it
+    ohttp_requests_total: Counter<u64>,
     /// Readable copies of the in-flight and open-tunnel counts. OpenTelemetry
     /// up-down counters are write-only from the application's side, so the
     /// heartbeat log reads these instead.
@@ -329,6 +352,25 @@ impl fmt::Display for PayjoinVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { (*self as u8).fmt(f) }
 }
 
+/// How a mailbox request reached the gateway.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OhttpLayer {
+    /// Encapsulated to the secp256k1 key configuration only
+    Classic,
+    /// Encapsulated to an ML-KEM-768 key configuration inside a secp256k1 one (BIP 77's
+    /// post-quantum OHTTP)
+    Nested,
+}
+
+impl fmt::Display for OhttpLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OhttpLayer::Classic => "classic",
+            OhttpLayer::Nested => "nested",
+        })
+    }
+}
+
 impl MetricsService {
     pub fn new(provider: Option<SdkMeterProvider>) -> Self {
         let provider = provider.unwrap_or_default();
@@ -364,6 +406,11 @@ impl MetricsService {
             .with_description("Total mailbox entries stored by protocol version")
             .build();
 
+        let ohttp_requests_total = meter
+            .u64_counter(OHTTP_REQUESTS)
+            .with_description("Total mailbox requests by OHTTP layering, classic or nested")
+            .build();
+
         Self {
             http_requests_total,
             http_requests_started_total,
@@ -371,6 +418,7 @@ impl MetricsService {
             active_tunnels,
             tunnel_sheds_total,
             db_entries_total,
+            ohttp_requests_total,
             pressure: Arc::new(ConnectionPressure::default()),
             windows: Arc::new(Mutex::new(ExportWindows::default())),
             storage: Arc::new(Mutex::new(None)),
@@ -504,6 +552,16 @@ impl MetricsService {
         self.windows.lock().expect("windows lock poisoned").db_entries.add(day);
     }
 
+    pub fn record_ohttp_request(&self, layer: OhttpLayer) {
+        self.ohttp_requests_total.add(1, &[KeyValue::new("layer", layer.to_string())]);
+        let day = SystemTime::now().days_since_epoch();
+        let mut windows = self.windows.lock().expect("windows lock poisoned");
+        match layer {
+            OhttpLayer::Classic => windows.ohttp_classic.add(day),
+            OhttpLayer::Nested => windows.ohttp_nested.add(day),
+        }
+    }
+
     /// Records `n` of every exportable event into the most recently settled
     /// reporting week, as if they had happened last week.
     #[cfg(test)]
@@ -516,6 +574,8 @@ impl MetricsService {
             windows.http_requests_started.add(day);
             windows.db_entries.add(day);
             windows.tunnel_sheds.add(day);
+            windows.ohttp_classic.add(day);
+            windows.ohttp_nested.add(day);
         }
     }
 }

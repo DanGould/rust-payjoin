@@ -29,7 +29,7 @@
 
 # --- Telemetry (requires `telemetry` feature) ---
 # Logs are never exported. What leaves this machine is described under
-# "Telemetry" in README.md: four settled-week counts, no attributes.
+# "Telemetry" in README.md: six settled-week counts, no attributes.
 # [telemetry]
 
 # OpenTelemetry Protocol (OTLP) endpoint to export metrics to
