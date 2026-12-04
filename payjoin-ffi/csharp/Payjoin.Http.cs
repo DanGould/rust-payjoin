@@ -59,7 +59,9 @@ namespace Payjoin.Http
         {
             ArgumentNullException.ThrowIfNull(directoryUrl);
 
-            var keysUrl = new System.Uri(directoryUrl, "/.well-known/ohttp-gateway");
+            // The key configuration list adds the directory's post-quantum configuration, if it
+            // has one. A directory without one answers with its bare configuration.
+            var keysUrl = new System.Uri(directoryUrl, "/.well-known/ohttp-gateway?config_list");
 
             using var request = new HttpRequestMessage(HttpMethod.Get, keysUrl);
             request.Headers.Accept.ParseAdd("application/ohttp-keys");

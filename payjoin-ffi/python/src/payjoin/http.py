@@ -11,7 +11,9 @@ async def fetch_ohttp_keys(
     directory_url: str,
     certificate: bytes,
 ) -> OhttpKeys:
-    keys_url = urljoin(directory_url, "/.well-known/ohttp-gateway")
+    # The key configuration list adds the directory's post-quantum configuration, if it has
+    # one. A directory without one answers with its bare configuration.
+    keys_url = urljoin(directory_url, "/.well-known/ohttp-gateway?config_list")
     ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ssl_context.check_hostname = True
     ssl_context.verify_mode = ssl.CERT_REQUIRED

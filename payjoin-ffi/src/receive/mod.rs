@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use error::{
@@ -681,14 +682,19 @@ impl ReceiverBuilder {
         let parsed_address = payjoin::bitcoin::Address::from_str(address.as_str())
             .map_err(BuildReceiverError::from)?
             .assume_checked();
-        Ok(Self(
-            payjoin::receive::v2::ReceiverBuilder::new(
-                parsed_address,
-                directory,
-                Arc::unwrap_or_clone(ohttp_keys).into(),
-            )
-            .map_err(BuildReceiverError::from)?,
-        ))
+        let ohttp_keys = Arc::unwrap_or_clone(ohttp_keys);
+        let pq_ohttp_keys = ohttp_keys.1.clone();
+        let builder = payjoin::receive::v2::ReceiverBuilder::new(
+            parsed_address,
+            directory,
+            ohttp_keys.into(),
+        )
+        .map_err(BuildReceiverError::from)?;
+        // Offer BIP 77's post-quantum layer whenever the directory offers post-quantum OHTTP.
+        Ok(Self(match pq_ohttp_keys {
+            Some(pq_ohttp_keys) => builder.with_post_quantum(pq_ohttp_keys),
+            None => builder,
+        }))
     }
 
     pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {
@@ -724,8 +730,16 @@ impl From<ReceiverBuilder> for payjoin::receive::v2::ReceiverBuilder {
     fn from(value: ReceiverBuilder) -> Self { value.0 }
 }
 
+// The second field records whether this process has stored the session's post-quantum key
+// message at the directory. Every copy of this state shares it, so a caller that keeps polling
+// with an older copy doesn't post the key message again. It lives only in memory: after a
+// restart the key message is posted once more, and the directory treats that as a duplicate of
+// the same bytes.
 #[derive(Clone, Debug, uniffi::Object)]
-pub struct Initialized(payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>);
+pub struct Initialized(
+    payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
+    Arc<AtomicBool>,
+);
 
 impl From<Initialized> for payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized> {
     fn from(value: Initialized) -> Self { value.0 }
@@ -733,26 +747,42 @@ impl From<Initialized> for payjoin::receive::v2::Receiver<payjoin::receive::v2::
 
 impl From<payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>> for Initialized {
     fn from(value: payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>) -> Self {
-        Self(value)
+        Self(value, Arc::new(AtomicBool::new(false)))
     }
 }
 
 #[derive(uniffi::Object)]
-#[allow(clippy::type_complexity)]
-pub struct InitializedTransition(
-    Arc<
-        RwLock<
-            Option<
-                payjoin::persist::MaybeFatalTransitionWithNoResults<
-                    payjoin::receive::v2::SessionEvent,
-                    payjoin::receive::v2::Receiver<payjoin::receive::v2::UncheckedOriginalPayload>,
-                    payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
-                    payjoin::receive::ProtocolError,
-                >,
-            >,
-        >,
-    >,
-);
+pub struct InitializedTransition(Arc<RwLock<Option<InitializedStep>>>);
+
+type PollTransition = payjoin::persist::MaybeFatalTransitionWithNoResults<
+    payjoin::receive::v2::SessionEvent,
+    payjoin::receive::v2::Receiver<payjoin::receive::v2::UncheckedOriginalPayload>,
+    payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
+    payjoin::receive::ProtocolError,
+>;
+
+enum InitializedStep {
+    Poll(Box<PollTransition>, Arc<AtomicBool>),
+    // The key message request persists nothing: on success the state stays as it was.
+    PqKeyPosted(Box<Initialized>, Result<(), payjoin::receive::v2::SessionError>),
+}
+
+impl InitializedStep {
+    fn pq_key_posted(
+        state: Box<Initialized>,
+        result: Result<(), payjoin::receive::v2::SessionError>,
+    ) -> Result<InitializedTransitionOutcome, ReceiverPersistedError> {
+        match result {
+            Ok(()) => {
+                state.1.store(true, Ordering::Relaxed);
+                Ok(InitializedTransitionOutcome::Stasis { inner: Arc::new(*state) })
+            }
+            Err(e) => Err(ReceiverPersistedError::Transient(ReceiverError::Protocol(Arc::new(
+                ProtocolError::from(payjoin::receive::ProtocolError::V2(e)),
+            )))),
+        }
+    }
+}
 
 #[uniffi::export]
 impl InitializedTransition {
@@ -765,8 +795,14 @@ impl InitializedTransition {
 
         let value = inner.take().expect("Already saved or moved");
 
-        let res = value.save(&adapter).map_err(ReceiverPersistedError::from)?;
-        Ok(res.into())
+        match value {
+            InitializedStep::Poll(transition, pq_key_posted) => {
+                let res = transition.save(&adapter).map_err(ReceiverPersistedError::from)?;
+                Ok(InitializedTransitionOutcome::new(res, pq_key_posted))
+            }
+            InitializedStep::PqKeyPosted(state, result) =>
+                InitializedStep::pq_key_posted(state, result),
+        }
     }
 
     pub async fn save_async(
@@ -779,8 +815,15 @@ impl InitializedTransition {
             inner.take().expect("Already saved or moved")
         };
 
-        let res = value.save_async(&adapter).await.map_err(ReceiverPersistedError::from)?;
-        Ok(res.into())
+        match value {
+            InitializedStep::Poll(transition, pq_key_posted) => {
+                let res =
+                    transition.save_async(&adapter).await.map_err(ReceiverPersistedError::from)?;
+                Ok(InitializedTransitionOutcome::new(res, pq_key_posted))
+            }
+            InitializedStep::PqKeyPosted(state, result) =>
+                InitializedStep::pq_key_posted(state, result),
+        }
     }
 }
 
@@ -790,25 +833,19 @@ pub enum InitializedTransitionOutcome {
     Stasis { inner: Arc<Initialized> },
 }
 
-impl
-    From<
-        payjoin::persist::OptionalTransitionOutcome<
-            payjoin::receive::v2::Receiver<payjoin::receive::v2::UncheckedOriginalPayload>,
-            payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
-        >,
-    > for InitializedTransitionOutcome
-{
-    fn from(
+impl InitializedTransitionOutcome {
+    fn new(
         value: payjoin::persist::OptionalTransitionOutcome<
             payjoin::receive::v2::Receiver<payjoin::receive::v2::UncheckedOriginalPayload>,
             payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
         >,
+        pq_key_posted: Arc<AtomicBool>,
     ) -> Self {
         match value {
             payjoin::persist::OptionalTransitionOutcome::Progress(payload) =>
                 Self::Progress { inner: Arc::new(payload.into()) },
             payjoin::persist::OptionalTransitionOutcome::Stasis(state) =>
-                Self::Stasis { inner: Arc::new(state.into()) },
+                Self::Stasis { inner: Arc::new(Initialized(state, pq_key_posted)) },
         }
     }
 }
@@ -826,6 +863,19 @@ impl Initialized {
         &self,
         ohttp_relay: String,
     ) -> Result<RequestResponse, ReceiverCreateRequestError> {
+        // A session offering BIP 77's post-quantum layer first stores its key message, which a
+        // sender needs before it can send anything. That request fails for a classic session,
+        // and any other failure of it recurs in the poll request below.
+        let pq_key_request = match self.1.load(Ordering::Relaxed) {
+            true => None,
+            false => self.0.create_pq_key_request(ohttp_relay.as_str()).ok(),
+        };
+        if let Some((req, ctx)) = pq_key_request {
+            return Ok(RequestResponse {
+                request: req.into(),
+                client_response: Arc::new(ClientResponse::for_pq_key_request(ctx)),
+            });
+        }
         self.0
             .create_poll_request(ohttp_relay)
             .map(|(req, ctx)| RequestResponse {
@@ -841,9 +891,14 @@ impl Initialized {
     /// an [`UncheckedOriginalPayload`] if the sender's Original PSBT is available,
     /// or [`Initialized`] if no proposal has arrived yet.
     pub fn process_response(&self, body: &[u8], ctx: &ClientResponse) -> InitializedTransition {
-        InitializedTransition(Arc::new(RwLock::new(Some(
-            self.0.clone().process_response(body, ctx.into()),
-        ))))
+        let step = if ctx.1 {
+            let result = self.0.process_pq_key_response(body, ctx.into());
+            InitializedStep::PqKeyPosted(Box::new(self.clone()), result)
+        } else {
+            let transition = self.0.clone().process_response(body, ctx.into());
+            InitializedStep::Poll(Box::new(transition), self.1.clone())
+        };
+        InitializedTransition(Arc::new(RwLock::new(Some(step))))
     }
 
     /// Build a V2 Payjoin URI from the receiver's context

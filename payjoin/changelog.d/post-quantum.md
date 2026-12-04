@@ -26,3 +26,5 @@
   bytes and responses 8320. A receiver learns whether its directory offers
   that with `ReceiverBuilder::create_pq_config_request` and
   `ReceiverBuilder::process_pq_config_response`.
+- Add `OhttpKeys::from_config_list` with `pq`, which reads the
+  secp256k1 configuration from a directory's key configuration list.

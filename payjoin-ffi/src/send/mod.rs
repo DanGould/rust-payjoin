@@ -115,6 +115,7 @@ macro_rules! impl_cancel_for_sender {
     };
 }
 
+impl_cancel_for_sender!(FetchingPqKeys);
 impl_cancel_for_sender!(WithReplyKey);
 impl_cancel_for_sender!(PollingForProposal);
 
@@ -173,6 +174,7 @@ impl SenderSessionOutcome {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum SendSession {
+    FetchingPqKeys { inner: Arc<FetchingPqKeys> },
     WithReplyKey { inner: Arc<WithReplyKey> },
     PollingForProposal { inner: Arc<PollingForProposal> },
     SenderPendingFallback { inner: Arc<SenderPendingFallback> },
@@ -183,8 +185,7 @@ impl From<payjoin::send::v2::SendSession> for SendSession {
     fn from(value: payjoin::send::v2::SendSession) -> Self {
         use payjoin::send::v2::SendSession;
         match value {
-            SendSession::WithReplyKey(inner) =>
-                Self::WithReplyKey { inner: Arc::new(inner.into()) },
+            SendSession::WithReplyKey(inner) => InitialSender::from(inner).into(),
             SendSession::PollingForProposal(inner) =>
                 Self::PollingForProposal { inner: Arc::new(inner.into()) },
             SendSession::PendingFallback(inner) =>
@@ -302,12 +303,43 @@ pub struct InitialSendTransition(
     >,
 );
 
+/// The state a new sender session starts in.
+///
+/// A session whose Payjoin URI offers BIP 77's post-quantum layer starts by fetching the
+/// receiver's post-quantum keys. Any other session starts ready to post the Original PSBT.
+#[derive(Clone, uniffi::Enum)]
+pub enum InitialSender {
+    FetchingPqKeys { inner: Arc<FetchingPqKeys> },
+    WithReplyKey { inner: Arc<WithReplyKey> },
+}
+
+// payjoin 1.x keeps the key fetch inside its `WithReplyKey` typestate. These bindings give that
+// step a state of its own, so a wallet handles it as it handles every other state.
+impl From<payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>> for InitialSender {
+    fn from(value: payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>) -> Self {
+        if value.needs_pq_keys() {
+            Self::FetchingPqKeys { inner: Arc::new(FetchingPqKeys(value)) }
+        } else {
+            Self::WithReplyKey { inner: Arc::new(value.into()) }
+        }
+    }
+}
+
+impl From<InitialSender> for SendSession {
+    fn from(value: InitialSender) -> Self {
+        match value {
+            InitialSender::FetchingPqKeys { inner } => Self::FetchingPqKeys { inner },
+            InitialSender::WithReplyKey { inner } => Self::WithReplyKey { inner },
+        }
+    }
+}
+
 #[uniffi::export]
 impl InitialSendTransition {
     pub fn save(
         &self,
         persister: Arc<dyn JsonSenderSessionPersister>,
-    ) -> Result<WithReplyKey, ForeignError> {
+    ) -> Result<InitialSender, ForeignError> {
         let adapter = CallbackPersisterAdapter::new(persister);
         let mut inner = self.0.write().expect("Lock should not be poisoned");
 
@@ -320,7 +352,7 @@ impl InitialSendTransition {
     pub async fn save_async(
         &self,
         persister: Arc<dyn JsonSenderSessionPersisterAsync>,
-    ) -> Result<WithReplyKey, ForeignError> {
+    ) -> Result<InitialSender, ForeignError> {
         let adapter = AsyncCallbackPersisterAdapter::new(persister);
         let value = {
             let mut inner = self.0.write().expect("Lock should not be poisoned");
@@ -350,10 +382,12 @@ impl SenderBuilder {
     /// Prepare an HTTP request and request context to process the response
     ///
     /// Call [`SenderBuilder::build_recommended()`] or other `build` methods
-    /// to create a [`WithReplyKey`]
+    /// to create the session's [`InitialSender`] state
     ///
     /// Only BIP 77 (v2) payjoin URIs are supported. A URI whose `pj` endpoint is
     /// BIP 78 (v1) only fails with [`SenderInputError::UnsupportedPjVersion`].
+    ///
+    /// The session follows BIP 77's post-quantum layer whenever the URI offers it.
     #[uniffi::constructor]
     pub fn new(psbt: String, uri: Arc<PjUri>) -> Result<Self, SenderInputError> {
         let psbt = payjoin::bitcoin::psbt::Psbt::from_str(psbt.as_str())
@@ -370,6 +404,8 @@ impl SenderBuilder {
             ),
             _ => return Err(SenderInputError::UnsupportedPjVersion),
         };
+        let builder =
+            builder.post_quantum().map_err(|e| SenderInputError::Build(Arc::new(e.into())))?;
         Ok(builder.into())
     }
 
@@ -452,6 +488,98 @@ impl SenderBuilder {
             .map_err(|e: payjoin::send::BuildSenderError| {
                 SenderInputError::Build(Arc::new(e.into()))
             })
+    }
+}
+
+/// A sender session fetching the receiver's post-quantum keys from the directory, which it must
+/// do before it can post the Original PSBT.
+#[derive(Clone, uniffi::Object)]
+pub struct FetchingPqKeys(payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>);
+
+#[derive(uniffi::Enum)]
+pub enum FetchingPqKeysTransitionOutcome {
+    /// The keys matched the URI and are stored with the session, which now posts the Original
+    /// PSBT.
+    Progress { inner: Arc<WithReplyKey> },
+    /// Another key request is needed: the directory has listed its post-quantum configuration,
+    /// or the receiver hasn't stored its key message yet.
+    Stasis { inner: Arc<FetchingPqKeys> },
+}
+
+impl
+    From<
+        payjoin::persist::OptionalTransitionOutcome<
+            payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+            payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+        >,
+    > for FetchingPqKeysTransitionOutcome
+{
+    fn from(
+        value: payjoin::persist::OptionalTransitionOutcome<
+            payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+            payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+        >,
+    ) -> Self {
+        match value {
+            payjoin::persist::OptionalTransitionOutcome::Progress(state) =>
+                Self::Progress { inner: Arc::new(state.into()) },
+            payjoin::persist::OptionalTransitionOutcome::Stasis(state) =>
+                Self::Stasis { inner: Arc::new(FetchingPqKeys(state)) },
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+#[allow(clippy::type_complexity)]
+pub struct FetchingPqKeysTransition(
+    Arc<
+        RwLock<
+            Option<
+                payjoin::persist::MaybeFatalTransitionWithNoResults<
+                    payjoin::send::v2::SessionEvent,
+                    payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+                    payjoin::send::v2::Sender<payjoin::send::v2::WithReplyKey>,
+                    payjoin::send::v2::DecapsulationError,
+                >,
+            >,
+        >,
+    >,
+);
+
+impl_save_for_transition!(FetchingPqKeysTransition, FetchingPqKeysTransitionOutcome);
+
+#[uniffi::export]
+impl FetchingPqKeys {
+    /// Construct the next request for the receiver's post-quantum keys.
+    ///
+    /// The first request asks the directory for its key configuration list. Every later one
+    /// asks for the receiver's key message.
+    pub fn create_pq_key_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestOhttpContext, CreateRequestError> {
+        self.0
+            .create_pq_key_request(ohttp_relay)
+            .map(|(req, ctx)| RequestOhttpContext {
+                request: req.into(),
+                ohttp_ctx: Arc::new(ctx.into()),
+            })
+            .map_err(Into::into)
+    }
+
+    /// Process the directory's response to the request from
+    /// [`FetchingPqKeys::create_pq_key_request`].
+    ///
+    /// Saving the transition fails with a fatal error, and closes the session, when the keys
+    /// don't match the URI. The original transaction can still be broadcast.
+    pub fn process_response(
+        &self,
+        response: &[u8],
+        ohttp_ctx: &ClientResponse,
+    ) -> FetchingPqKeysTransition {
+        FetchingPqKeysTransition(Arc::new(RwLock::new(Some(
+            self.0.clone().process_pq_key_response(response, ohttp_ctx.into()),
+        ))))
     }
 }
 

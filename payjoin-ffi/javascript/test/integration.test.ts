@@ -657,9 +657,11 @@ async function testIntegrationV2ToV2(
 
     const pjUri = session.pjUri();
     const psbt = buildSweepPsbt(sender, pjUri as PJ<"PjUri">);
-    const reqCtx = new payjoin.SenderBuilder(psbt, pjUri)
+    const initialSender = new payjoin.SenderBuilder(psbt, pjUri)
         .buildRecommended(1000n)
         .save(senderPersister);
+    assert.ok(initialSender instanceof payjoin.InitialSender.WithReplyKey);
+    const reqCtx = initialSender.inner.inner;
 
     const request = reqCtx.createV2PostRequest(ohttpRelay);
     const response = await fetch(request.request.url, {

@@ -374,11 +374,44 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             # Inside the Sender:
             # Create a funded PSBT (not broadcasted) to address with amount given in the pj_uri
             pj_uri = session.pj_uri()
+            # The test directory offers post-quantum OHTTP, so the receiver offers the layer.
+            self.assertIn("PQ1", pj_uri.pj_endpoint())
             psbt = build_sweep_psbt(self.sender, pj_uri)
-            req_ctx: WithReplyKey = (
+            initial_sender = (
                 SenderBuilder(psbt, pj_uri)
                 .build_recommended(1000)
                 .save(sender_persister)
+            )
+            # The sender follows the post-quantum layer: it fetches the directory's key
+            # configuration list and then the receiver's key message before it posts the
+            # Original PSBT.
+            self.assertTrue(initial_sender.is_FETCHING_PQ_KEYS())
+            self.assertTrue(
+                replay_sender_event_log(sender_persister).state().is_FETCHING_PQ_KEYS()
+            )
+            fetching: FetchingPqKeys = initial_sender.inner
+            req_ctx: Optional[WithReplyKey] = None
+            key_steps = 0
+            while req_ctx is None:
+                key_steps += 1
+                self.assertLessEqual(key_steps, 2)
+                key_request = fetching.create_pq_key_request(ohttp_relay)
+                response = await agent.post(
+                    url=key_request.request.url,
+                    headers={"Content-Type": key_request.request.content_type},
+                    content=key_request.request.body,
+                )
+                outcome = fetching.process_response(
+                    response.content, key_request.ohttp_ctx
+                ).save(sender_persister)
+                if outcome.is_STASIS():
+                    fetching = outcome.inner
+                else:
+                    req_ctx = outcome.inner
+            self.assertEqual(key_steps, 2)
+            # The keys are stored with the session, so a restart resumes after the fetch.
+            self.assertTrue(
+                replay_sender_event_log(sender_persister).state().is_WITH_REPLY_KEY()
             )
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(
                 ohttp_relay
@@ -391,6 +424,8 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             send_ctx: PollingForProposal = req_ctx.process_response(
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
+            # The Original PSBT went out nested in the directory's post-quantum OHTTP key.
+            self.assertEqual(len(request_send.request.body), 9728)
             # POST Original PSBT
 
             # **********************

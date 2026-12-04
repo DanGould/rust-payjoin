@@ -36,10 +36,10 @@ use payjoin::bitcoin::{Address, Amount, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_sender_event_log, CanBroadcast, InitializedTransitionOutcome, IsInputOwned,
-    IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister, JsonSenderSessionPersister,
-    OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt, ReceiveSession,
-    ReceiverBuilder, SendSession, SenderBuilder,
+    replay_sender_event_log, CanBroadcast, InitialSender, InitializedTransitionOutcome,
+    IsInputOwned, IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister,
+    JsonSenderSessionPersister, OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt,
+    ReceiveSession, ReceiverBuilder, SendSession, SenderBuilder,
 };
 
 const INFALLIBLE: &str = "the in-memory persister cannot fail";
@@ -533,7 +533,12 @@ fn run_session(
             builder.build_with_additional_fee(max, change_index, s.sender_min_fee_rate, clamp),
     };
     let Ok(built) = built else { return Stage::Rejected };
-    let sender = built.save(send_persister.clone()).expect(INFALLIBLE);
+    // The receiver's key configuration has no post-quantum key, so its URI offers no `PQ`.
+    let InitialSender::WithReplyKey { inner: sender } =
+        built.save(send_persister.clone()).expect(INFALLIBLE)
+    else {
+        panic!("a sender for a classic URI starts ready to post its original")
+    };
     let mut stage = Stage::SenderCreated;
 
     // Sender posts the original PSBT (message A).
