@@ -24,7 +24,6 @@
 use bitcoin::Address;
 pub use error::{CreateRequestError, DecapsulationError};
 use error::{InternalCreateRequestError, InternalDecapsulationError};
-use ohttp::ClientResponse;
 use serde::{Deserialize, Serialize};
 pub use session::{
     replay_event_log, replay_event_log_async, SessionEvent, SessionHistory, SessionOutcome,
@@ -37,9 +36,11 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_b, encrypt_message_a, HpkeSecretKey};
 #[cfg(feature = "pq")]
+use crate::ohttp::process_config_list_res;
+#[cfg(feature = "pq")]
 use crate::ohttp::DirectoryResponseError;
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpResponse, PqOhttpKeys,
+    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpResponse, PqOhttpKeys,
 };
 #[cfg(feature = "pq")]
 use crate::persist::MaybeFatalTransitionWithNoResults;
@@ -289,6 +290,15 @@ impl SessionContext {
         full_relay_url(&self.pj_param, ohttp_relay)
     }
 
+    /// The key configurations every request of this session is encapsulated to: nested inside
+    /// the committed post-quantum configuration when the session uses the post-quantum layer.
+    fn encapsulation(&self) -> Result<Encapsulation<'_>, InternalCreateRequestError> {
+        Ok(match self.pq_keys()? {
+            Some(keys) => Encapsulation::Nested(self.pj_param.ohttp_keys(), &keys.ohttp_keys),
+            None => Encapsulation::Classic(self.pj_param.ohttp_keys()),
+        })
+    }
+
     /// The receiver's verified post-quantum keys, or `None` for a classic session. Fails while
     /// the keys are still to be fetched, because the session must not fall back to classic.
     fn pq_keys(&self) -> Result<Option<&PqKeys>, InternalCreateRequestError> {
@@ -343,6 +353,10 @@ pub(crate) struct SenderPq {
     encapsulation_seed: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keys: Option<PqKeys>,
+    /// The post-quantum configuration the directory lists, used only to fetch the key message.
+    /// The session itself uses the configuration the commitment covers.
+    #[serde(skip)]
+    listed: Option<PqOhttpKeys>,
 }
 
 /// The receiver's post-quantum keys, as checked against the URI's commitment.
@@ -356,7 +370,7 @@ impl SenderPq {
     fn new(commitment: Commitment) -> Self {
         let mut encapsulation_seed = [0u8; 32];
         hpke::rand_core::RngCore::fill_bytes(&mut hpke::rand_core::OsRng, &mut encapsulation_seed);
-        Self { commitment, encapsulation_seed, keys: None }
+        Self { commitment, encapsulation_seed, keys: None, listed: None }
     }
 
     /// Message A, whose inner layer is the same on every call so that any copy the receiver
@@ -562,7 +576,7 @@ impl Sender<WithReplyKey> {
             self.session_context.psbt_ctx.min_fee_rate,
         )?;
         let (request, ohttp_ctx) = extract_request(&self.session_context, ohttp_relay, body)?;
-        Ok((request, OhttpResponse::new(ohttp_ctx)))
+        Ok((request, ohttp_ctx))
     }
 
     /// Process the Payjoin directory response to the posted Original PSBT.
@@ -579,7 +593,7 @@ impl Sender<WithReplyKey> {
         post_ctx: OhttpResponse,
     ) -> MaybeFatalTransition<SessionEvent, Sender<PollingForProposal>, DecapsulationError, (), Self>
     {
-        match process_post_res(response, post_ctx.into_inner()) {
+        match process_post_res(response, post_ctx) {
             Ok(()) => {}
             Err(e) =>
                 if e.is_fatal() {
@@ -612,7 +626,9 @@ impl Sender<WithReplyKey> {
 ///
 /// While [`Sender<WithReplyKey>::needs_pq_keys`] is true, build each request with
 /// [`Sender<WithReplyKey>::create_pq_key_request`] and pass its response to
-/// [`Sender<WithReplyKey>::process_pq_key_response`]. Each request GETs the key mailbox, until the
+/// [`Sender<WithReplyKey>::process_pq_key_response`]. The first request asks the directory for its
+/// key configuration list over classic OHTTP, which names nothing specific to the session. Every
+/// later one GETs the key mailbox nested inside the listed post-quantum configuration, until the
 /// receiver's key message is there. Once the keys are verified and persisted,
 /// [`Sender<WithReplyKey>::create_v2_post_request`] posts the Original PSBT.
 #[cfg(feature = "pq")]
@@ -640,18 +656,24 @@ impl Sender<WithReplyKey> {
         if ctx.pj_param.expiration().elapsed() {
             return Err(InternalCreateRequestError::Expired(ctx.pj_param.expiration()).into());
         }
+        let (target, encapsulation) = match &pq.listed {
+            None => (
+                "/.well-known/ohttp-gateway?config_list".to_string(),
+                Encapsulation::Classic(ctx.pj_param.ohttp_keys()),
+            ),
+            Some(listed) => (
+                pq.commitment.key_mailbox_id().to_string(),
+                Encapsulation::Nested(ctx.pj_param.ohttp_keys(), listed),
+            ),
+        };
         let url = ctx
             .pj_param
             .endpoint()
-            .join(&pq.commitment.key_mailbox_id().to_string())
+            .join(&target)
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
-        let (body, ohttp_ctx) =
-            ohttp_encapsulate(ctx.pj_param.ohttp_keys(), "GET", url.as_str(), None)
-                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
-        Ok((
-            Request::new_v2(&ctx.full_relay_url(ohttp_relay)?, &body),
-            OhttpResponse::new(ohttp_ctx),
-        ))
+        let (body, ohttp_ctx) = ohttp_encapsulate(encapsulation, "GET", url.as_str(), None)
+            .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        Ok((Request::new_v2(&ctx.full_relay_url(ohttp_relay)?, &body), ohttp_ctx))
     }
 
     /// Process the directory's response to the request from
@@ -661,14 +683,15 @@ impl Sender<WithReplyKey> {
     /// - Progress: the receiver's keys matched the URI and are stored with the session, which
     ///   now posts the Original PSBT. If those keys name a suite this crate doesn't implement,
     ///   the session continues as classic BIP 77.
-    /// - Stasis: the receiver hasn't stored its key message yet; make another key request. A
-    ///   directory that withholds the key message can delay the session until it expires, never
-    ///   make it classic.
-    /// - A transient error when the directory's answer is unusable for now.
+    /// - Stasis: another key request is needed. The directory has listed its post-quantum
+    ///   configuration, or the receiver hasn't stored its key message yet. A directory that
+    ///   withholds the key message can delay the session until it expires, never make it classic.
+    /// - A transient error when the directory's answer is unusable for now, including a key
+    ///   configuration list without a post-quantum configuration.
     /// - A fatal error when the key message doesn't match the URI. The session is closed; the
     ///   original transaction can still be broadcast.
     pub fn process_pq_key_response(
-        self,
+        mut self,
         response: &[u8],
         ohttp_ctx: OhttpResponse,
     ) -> MaybeFatalTransitionWithNoResults<
@@ -677,13 +700,29 @@ impl Sender<WithReplyKey> {
         Sender<WithReplyKey>,
         DecapsulationError,
     > {
-        let Some(pq) = self.session_context.pq.as_ref().filter(|pq| pq.keys.is_none()) else {
+        let Some(pq) = self.session_context.pq.as_mut().filter(|pq| pq.keys.is_none()) else {
             return MaybeFatalTransitionWithNoResults::transient(
                 InternalDecapsulationError::NoPqKeysPending.into(),
                 self,
             );
         };
-        let key_message = match process_get_res(response, ohttp_ctx.into_inner()) {
+        if pq.listed.is_none() {
+            return match process_config_list_res(response, ohttp_ctx) {
+                Ok(Some(listed)) => {
+                    pq.listed = Some(listed);
+                    MaybeFatalTransitionWithNoResults::no_results(self)
+                }
+                Ok(None) => MaybeFatalTransitionWithNoResults::transient(
+                    InternalDecapsulationError::NoPqOhttpKeys.into(),
+                    self,
+                ),
+                Err(e) => MaybeFatalTransitionWithNoResults::transient(
+                    InternalDecapsulationError::DirectoryResponse(e).into(),
+                    self,
+                ),
+            };
+        }
+        let key_message = match process_get_res(response, ohttp_ctx) {
             Ok(Some(key_message)) => key_message,
             Ok(None)
             | Err(DirectoryResponseError::UnexpectedStatusCode(http::StatusCode::NOT_FOUND)) =>
@@ -703,6 +742,7 @@ impl Sender<WithReplyKey> {
                     ohttp_keys: PqOhttpKeys::decode(&keys.config)
                         .expect("the key message check validated the config"),
                 }),
+                listed: None,
                 ..pq
             }),
             // The receiver committed to a suite this crate doesn't implement.
@@ -724,11 +764,10 @@ pub(crate) fn extract_request(
     session_context: &SessionContext,
     ohttp_relay: impl IntoUrl,
     body: Vec<u8>,
-) -> Result<(Request, ClientResponse), CreateRequestError> {
+) -> Result<(Request, OhttpResponse), CreateRequestError> {
     let reply_pk = HpkeKeyPair::from_secret_key(&session_context.reply_key).1;
     let receiver_pk = session_context.pj_param.receiver_pubkey();
-    // A post-quantum session doesn't send Message A before it has the receiver's keys.
-    session_context.pq_keys()?;
+    let encapsulation = session_context.encapsulation()?;
     let body = match &session_context.pq {
         Some(pq) => pq.encrypt_message_a(body, &reply_pk, receiver_pk).map(|(body, _)| body),
         None => encrypt_message_a(body, &reply_pk, receiver_pk),
@@ -736,7 +775,7 @@ pub(crate) fn extract_request(
     .map_err(InternalCreateRequestError::Hpke)?;
 
     let (body, ohttp_ctx) = ohttp_encapsulate(
-        session_context.pj_param.ohttp_keys(),
+        encapsulation,
         "POST",
         session_context.pj_param.endpoint().as_str(),
         Some(&body),
@@ -808,6 +847,7 @@ impl Sender<PollingForProposal> {
             .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
         let reply_pk = HpkeKeyPair::from_secret_key(&self.session_context.reply_key).1;
         let receiver_pk = self.session_context.pj_param.receiver_pubkey();
+        let encapsulation = self.session_context.encapsulation()?;
         let body = match &self.session_context.pq {
             // A poll body is never decrypted. It takes the shape of a fresh Message A so that a
             // poll looks like any other request, and its randomness must not come from the
@@ -824,14 +864,10 @@ impl Sender<PollingForProposal> {
             None => encrypt_message_a(Vec::new(), &reply_pk, receiver_pk),
         }
         .map_err(InternalCreateRequestError::Hpke)?;
-        let ohttp_keys = self.session_context.pj_param.ohttp_keys();
-        let (body, ohttp_ctx) = ohttp_encapsulate(ohttp_keys, "GET", url.as_str(), Some(&body))
+        let (body, ohttp_ctx) = ohttp_encapsulate(encapsulation, "GET", url.as_str(), Some(&body))
             .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
 
-        Ok((
-            Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body),
-            OhttpResponse::new(ohttp_ctx),
-        ))
+        Ok((Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body), ohttp_ctx))
     }
 
     /// Process the Payjoin directory polling response.
@@ -858,7 +894,7 @@ impl Sender<PollingForProposal> {
         Sender<PollingForProposal>,
         ResponseError,
     > {
-        let body = match process_get_res(response, ohttp_ctx.into_inner()) {
+        let body = match process_get_res(response, ohttp_ctx) {
             Ok(Some(body)) => body,
             Ok(None) => return MaybeSuccessTransitionWithNoResults::no_results(self),
             Err(e) =>

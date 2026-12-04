@@ -87,6 +87,9 @@ pub(crate) enum InternalDecapsulationError {
     /// The session isn't waiting for the receiver's post-quantum keys
     #[cfg(feature = "pq")]
     NoPqKeysPending,
+    /// The directory offers no post-quantum OHTTP key configuration
+    #[cfg(feature = "pq")]
+    NoPqOhttpKeys,
     /// The key message was malformed or didn't match the URI's commitment
     #[cfg(feature = "pq")]
     PqKeyMessage(crate::pq::KeyMessageError),
@@ -103,6 +106,8 @@ impl fmt::Display for DecapsulationError {
             NoPqKeysPending =>
                 write!(f, "The session isn't waiting for the receiver's post-quantum keys"),
             #[cfg(feature = "pq")]
+            NoPqOhttpKeys => write!(f, "The directory offers no post-quantum OHTTP keys"),
+            #[cfg(feature = "pq")]
             PqKeyMessage(e) => write!(f, "Invalid post-quantum key message: {e}"),
         }
     }
@@ -116,7 +121,7 @@ impl std::error::Error for DecapsulationError {
             Hpke(error) => Some(error),
             DirectoryResponse(e) => Some(e),
             #[cfg(feature = "pq")]
-            NoPqKeysPending => None,
+            NoPqKeysPending | NoPqOhttpKeys => None,
             #[cfg(feature = "pq")]
             PqKeyMessage(e) => Some(e),
         }

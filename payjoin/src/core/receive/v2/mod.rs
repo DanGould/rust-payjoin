@@ -50,9 +50,11 @@ use super::{
 use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
+#[cfg(feature = "pq")]
+use crate::ohttp::process_config_list_res;
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse, PqOhttpKeys,
+    ohttp_encapsulate, process_get_res, process_post_res, Encapsulation, OhttpEncapsulationError,
+    OhttpKeys, OhttpResponse, PqOhttpKeys,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -132,6 +134,15 @@ impl SessionContext {
     // typestate machinery
     pub(crate) fn reply_mailbox_id(&self) -> ShortId {
         ShortId::from(self.reply_key.as_ref().unwrap_or(self.receiver_key.public_key()))
+    }
+
+    /// The key configurations every request of this session is encapsulated to: nested inside
+    /// the directory's post-quantum configuration when the session offers the post-quantum layer.
+    fn encapsulation(&self) -> Encapsulation<'_> {
+        match &self.pq {
+            Some(pq) => Encapsulation::Nested(&self.ohttp_keys, &pq.ohttp_keys),
+            None => Encapsulation::Classic(&self.ohttp_keys),
+        }
     }
 
     /// Encrypt a reply to the sender's reply key, in the post-quantum form when the sender's
@@ -897,6 +908,51 @@ impl ReceiverBuilder {
         Self(SessionContext { max_fee_rate, ..self.0 })
     }
 
+    /// Construct an OHTTP encapsulated request for the directory's key configuration list, to
+    /// learn whether it offers post-quantum OHTTP.
+    ///
+    /// The request goes over classic OHTTP to the keys this builder was given and names nothing
+    /// specific to the session. Pass the response to
+    /// [`ReceiverBuilder::process_pq_config_response`].
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn create_pq_config_request(
+        &self,
+        ohttp_relay: impl IntoUrl,
+    ) -> Result<(Request, OhttpResponse), CreateRequestError> {
+        let target = self
+            .0
+            .directory
+            .join("/.well-known/ohttp-gateway?config_list")
+            .map_err(|e| InternalCreateRequestError::Url(e.into()))?;
+        let (body, ctx) = ohttp_encapsulate(
+            Encapsulation::Classic(&self.0.ohttp_keys),
+            "GET",
+            target.as_str(),
+            None,
+        )?;
+        let req = Request::new_v2(&self.0.full_relay_url(ohttp_relay)?, &body);
+        Ok((req, ctx))
+    }
+
+    /// Process the directory's key configuration list and offer the post-quantum layer if the
+    /// directory lists a post-quantum configuration, as [`ReceiverBuilder::with_post_quantum`]
+    /// does. If it lists none, the builder is returned unchanged and the session stays classic.
+    #[cfg(feature = "pq")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
+    pub fn process_pq_config_response(
+        self,
+        res: &[u8],
+        ohttp_context: OhttpResponse,
+    ) -> Result<Self, SessionError> {
+        match process_config_list_res(res, ohttp_context)
+            .map_err(InternalSessionError::DirectoryResponse)?
+        {
+            Some(pq_ohttp_keys) => Ok(self.with_post_quantum(pq_ohttp_keys)),
+            None => Ok(self),
+        }
+    }
+
     /// Offer BIP 77's post-quantum layer in this session, committing the Payjoin URI to a fresh
     /// ML-KEM-768 key and to the directory's post-quantum OHTTP key configuration.
     ///
@@ -905,8 +961,10 @@ impl ReceiverBuilder {
     /// [`Receiver<Initialized>::process_pq_key_response`] to succeed: a sender that finds no key
     /// message can't complete the session.
     ///
-    /// Obtain `pq_ohttp_keys` with [`PqOhttpKeys::from_config_list`]. If the directory offers
-    /// none, leave this unset and the session stays classic.
+    /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
+    /// A key configuration list obtained another way can be read with
+    /// [`PqOhttpKeys::from_config_list`]. If the directory offers none, leave this unset and the
+    /// session stays classic.
     #[cfg(feature = "pq")]
     #[cfg_attr(docsrs, doc(cfg(feature = "pq")))]
     pub fn with_post_quantum(self, pq_ohttp_keys: PqOhttpKeys) -> Self {
@@ -947,7 +1005,7 @@ impl Receiver<Initialized> {
         }
         let (body, ohttp_ctx) = self.fallback_req_body()?;
         let req = Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ohttp_ctx)))
+        Ok((req, ohttp_ctx))
     }
 
     /// Process the Payjoin directory polling response.
@@ -967,7 +1025,7 @@ impl Receiver<Initialized> {
         ProtocolError,
     > {
         let current_state = self.clone();
-        let proposal = match self.inner_process_res(body, context.into_inner()) {
+        let proposal = match self.inner_process_res(body, context) {
             Ok(proposal) => proposal,
             Err(e) => match e {
                 ProtocolError::V2(SessionError(InternalSessionError::DirectoryResponse(
@@ -1012,7 +1070,7 @@ impl Receiver<Initialized> {
     fn inner_process_res(
         self,
         body: &[u8],
-        context: ohttp::ClientResponse,
+        context: OhttpResponse,
     ) -> Result<Option<(OriginalPayload, Option<HpkePublicKey>)>, ProtocolError> {
         let body = match process_get_res(body, context)
             .map_err(|e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into()))?
@@ -1032,17 +1090,17 @@ impl Receiver<Initialized> {
         }
     }
 
-    fn fallback_req_body(
-        &self,
-    ) -> Result<
-        ([u8; crate::directory::ENCAPSULATED_MESSAGE_BYTES], ohttp::ClientResponse),
-        OhttpEncapsulationError,
-    > {
+    fn fallback_req_body(&self) -> Result<(Vec<u8>, OhttpResponse), OhttpEncapsulationError> {
         let fallback_target = mailbox_endpoint(
             &self.session_context.directory,
             &self.session_context.proposal_mailbox_id(),
         );
-        ohttp_encapsulate(&self.session_context.ohttp_keys, "GET", fallback_target.as_str(), None)
+        ohttp_encapsulate(
+            self.session_context.encapsulation(),
+            "GET",
+            fallback_target.as_str(),
+            None,
+        )
     }
 
     fn extract_proposal_from_v1(self, response: &str) -> Result<OriginalPayload, ProtocolError> {
@@ -1112,13 +1170,13 @@ impl Receiver<Initialized> {
         let (commitment, key_message) = pq.key_message();
         let target = mailbox_endpoint(&session_context.directory, &commitment.key_mailbox_id());
         let (body, ctx) = ohttp_encapsulate(
-            &session_context.ohttp_keys,
+            session_context.encapsulation(),
             "POST",
             target.as_str(),
             Some(&key_message),
         )?;
         let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ctx)))
+        Ok((req, ctx))
     }
 
     /// Process the directory's response to the key message request. Share the Payjoin URI only
@@ -1130,7 +1188,7 @@ impl Receiver<Initialized> {
         res: &[u8],
         ohttp_context: OhttpResponse,
     ) -> Result<(), SessionError> {
-        process_post_res(res, ohttp_context.into_inner())
+        process_post_res(res, ohttp_context)
             .map_err(|e| InternalSessionError::DirectoryResponse(e).into())
     }
 
@@ -2041,14 +2099,14 @@ impl Receiver<PayjoinProposal> {
         }
         tracing::trace!("Payjoin PSBT target: {}", target_resource.as_str());
         let (body, ctx) = ohttp_encapsulate(
-            &self.session_context.ohttp_keys,
+            self.session_context.encapsulation(),
             method,
             target_resource.as_str(),
             Some(&body),
         )?;
 
         let req = Request::new_v2(&self.session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ctx)))
+        Ok((req, ctx))
     }
 
     /// Process the Payjoin directory response to the posted Payjoin proposal.
@@ -2066,7 +2124,7 @@ impl Receiver<PayjoinProposal> {
         Receiver<PendingFallback>,
         Self,
     > {
-        match process_post_res(res, ohttp_context.into_inner()) {
+        match process_post_res(res, ohttp_context) {
             Ok(_) => MaybeFatalTransition::success(
                 SessionEvent::PostedPayjoinProposal(),
                 Receiver {
@@ -2157,11 +2215,15 @@ impl Receiver<HasReplyableError> {
                 err.to_json().to_string().as_bytes().to_vec()
             }
         };
-        let (body, ohttp_ctx) =
-            ohttp_encapsulate(&session_context.ohttp_keys, "POST", mailbox.as_str(), Some(&body))
-                .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
+        let (body, ohttp_ctx) = ohttp_encapsulate(
+            session_context.encapsulation(),
+            "POST",
+            mailbox.as_str(),
+            Some(&body),
+        )
+        .map_err(InternalCreateRequestError::OhttpEncapsulation)?;
         let req = Request::new_v2(&session_context.full_relay_url(ohttp_relay)?, &body);
-        Ok((req, OhttpResponse::new(ohttp_ctx)))
+        Ok((req, ohttp_ctx))
     }
 
     /// Process the Payjoin directory response to the posted replyable error.
@@ -2183,7 +2245,7 @@ impl Receiver<HasReplyableError> {
         let protocol_error =
             |e| ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
 
-        match (process_post_res(res, ohttp_context.into_inner()), pending) {
+        match (process_post_res(res, ohttp_context), pending) {
             (Ok(_), Some(pending_fallback)) =>
                 MaybeTerminalSuccessTransition::advance(event, pending_fallback),
             (Ok(_), None) => MaybeTerminalSuccessTransition::terminate(event),

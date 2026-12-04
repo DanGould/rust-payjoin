@@ -21,3 +21,8 @@
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES` with `pq`, the sizes of a
   nested post-quantum OHTTP request and response.
+- A post-quantum session sends every request through the directory's
+  ML-KEM-768 OHTTP key, nested inside its secp256k1 key: requests are 9728
+  bytes and responses 8320. A receiver learns whether its directory offers
+  that with `ReceiverBuilder::create_pq_config_request` and
+  `ReceiverBuilder::process_pq_config_response`.
