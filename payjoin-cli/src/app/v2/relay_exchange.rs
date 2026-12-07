@@ -6,13 +6,14 @@
 //! relays in turn: it calls `build` for a relay, sends the request, and hands
 //! the response to `process`, which consumes the state and hands it back on
 //! a transient rejection so the next relay can be tried.
+use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, Receiver,
-    UncheckedOriginalPayload,
+    ReceiverBuilder, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
 use payjoin::OhttpResponse;
@@ -78,6 +79,17 @@ where
             }
             Err(e) if e.is_fatal() => Processed::Fatal(e),
             Err(e) => Processed::Storage(e),
+        }
+    }
+}
+
+impl<S, T, E> Processed<S, T, E> {
+    fn map_state<S2>(self, f: impl FnOnce(S) -> S2) -> Processed<S2, T, E> {
+        match self {
+            Processed::Done(output) => Processed::Done(output),
+            Processed::Transient(state, message) => Processed::Transient(f(state), message),
+            Processed::Fatal(e) => Processed::Fatal(e),
+            Processed::Storage(e) => Processed::Storage(e),
         }
     }
 }
@@ -166,6 +178,88 @@ impl_relay_exchange!(
     create_v2_post_request,
     process_response
 );
+/// One step of a sender fetching the receiver's post-quantum keys, which it
+/// needs before it can post the Original PSBT.
+pub(crate) struct PqKeyFetch(pub(crate) Sender<WithReplyKey>);
+
+impl RelayExchange for PqKeyFetch {
+    type Persister = SenderPersister;
+    type Ctx = OhttpResponse;
+    type Output = OptionalTransitionOutcome<Sender<WithReplyKey>, Sender<WithReplyKey>>;
+    type Error = PersistedError<
+        payjoin::send::v2::DecapsulationError,
+        crate::db::error::Error,
+        (),
+        Sender<WithReplyKey>,
+    >;
+    type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_pq_key_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        persister: &SenderPersister,
+    ) -> Processed<Self, Self::Output, Self::Error> {
+        Processed::from(self.0.process_pq_key_response(body, ctx).save(persister)).map_state(Self)
+    }
+}
+
+/// A receiver asking its directory whether it serves a post-quantum OHTTP
+/// configuration. Nothing is persisted: the builder comes back offering the
+/// post-quantum layer if it does, and unchanged if it doesn't.
+pub(crate) struct PqConfigQuery(pub(crate) ReceiverBuilder);
+
+impl RelayExchange for PqConfigQuery {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = ReceiverBuilder;
+    type Error = Infallible;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_pq_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, ReceiverBuilder, Infallible> {
+        match self.0.clone().process_pq_config_response(body, ctx) {
+            Ok(builder) => Processed::Done(builder),
+            Err(e) => Processed::Transient(self, e.to_string()),
+        }
+    }
+}
+
+/// A receiver storing its post-quantum key message at the directory. The
+/// message is the same every time, so storing it again is harmless.
+pub(crate) struct PqKeyPublish(pub(crate) Receiver<Initialized>);
+
+impl RelayExchange for PqKeyPublish {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = ();
+    type Error = Infallible;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.0.create_pq_key_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(self, body: &[u8], ctx: OhttpResponse, _: &()) -> Processed<Self, (), Infallible> {
+        match self.0.process_pq_key_response(body, ctx) {
+            Ok(()) => Processed::Done(()),
+            Err(e) => Processed::Transient(self, e.to_string()),
+        }
+    }
+}
+
 impl_relay_exchange!(
     Sender<PollingForProposal>,
     SenderPersister,

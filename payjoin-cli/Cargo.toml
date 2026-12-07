@@ -28,7 +28,7 @@ v1 = [
   "http-body-util",
   "reqwest/stream",
 ]
-v2 = ["payjoin/v2", "payjoin/io"]
+v2 = ["payjoin/v2", "payjoin/io", "payjoin/pq"]
 
 [dependencies]
 ahash = "0.7.8"
