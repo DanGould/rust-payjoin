@@ -30,3 +30,5 @@
 - Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
   `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
   nested post-quantum OHTTP request and response.
+- Add `OhttpKeys::from_config_list`, which reads the secp256k1
+  configuration from a directory's key configuration list.
