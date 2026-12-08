@@ -32,3 +32,4 @@
   nested post-quantum OHTTP request and response.
 - Add `OhttpKeys::from_config_list`, which reads the secp256k1
   configuration from a directory's key configuration list.
+- Session logs saved by payjoin 1.3.0 still replay.
