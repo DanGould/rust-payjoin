@@ -20,7 +20,7 @@ use payjoin::send::v2::{
     PollingForProposal, PqConfigFetch, PqKeyFetch, SendSession, Sender, SenderBuilder,
     SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
-use payjoin::{ImplementationError, PjParam, Uri};
+use payjoin::{ImplementationError, PjParam, Uri, Url};
 use tokio::sync::watch;
 
 use super::config::Config;
@@ -651,14 +651,10 @@ impl AppTrait for App {
     async fn receive_payjoin(&self, amount: Amount) -> Result<()> {
         let address = self.wallet().get_new_address()?;
         let persister = ReceiverPersister::new(self.db.clone())?;
-        let (directory, ohttp_keys) = loop {
+        let receiver_builder = loop {
             let directory = self.mailroom_manager.choose_directory()?;
-            match self
-                .mailroom_manager
-                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory)
-                .await
-            {
-                Ok(keys) => break (directory, keys.ohttp_keys),
+            match self.receiver_builder(&directory, &address).await {
+                Ok(builder) => break builder,
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
@@ -666,8 +662,7 @@ impl AppTrait for App {
                 }
             }
         };
-        let mut receiver_builder =
-            ReceiverBuilder::new(address, directory.as_str(), ohttp_keys)?.with_amount(amount);
+        let mut receiver_builder = receiver_builder.with_amount(amount);
         if let Some(max_fee_rate) = self.config.max_fee_rate {
             receiver_builder = receiver_builder.with_max_fee_rate(max_fee_rate);
         }
@@ -1110,6 +1105,47 @@ impl App {
                 self.cancel_sender_session(persister.session_id(), true)?;
                 Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Aborted)))
             }
+            RelayOutcome::Failed(e) => Err(e.into()),
+        }
+    }
+
+    /// A receiver builder for `directory`. If the directory serves a
+    /// post-quantum OHTTP configuration, the builder offers BIP 77's
+    /// post-quantum layer, and its key message is stored at the directory
+    /// before this returns, so the URI can be shared as soon as the session
+    /// exists.
+    ///
+    /// Fails if no relay returns the directory's key configuration list or if
+    /// the directory doesn't store the key message. Making the session classic
+    /// then would let a relay that drops the request decide that it is.
+    async fn receiver_builder(
+        &self,
+        directory: &Url,
+        address: &Address,
+    ) -> Result<ReceiverBuilder> {
+        let ohttp_keys = self
+            .mailroom_manager
+            .unwrap_ohttp_keys_or_else_fetch_from_directory(directory)
+            .await?
+            .ohttp_keys;
+        let builder = ReceiverBuilder::new(address.clone(), directory.as_str(), ohttp_keys)?;
+        let asked = self.mailroom_manager.post_via_relay(builder.clone(), &()).await?;
+        let pq_ohttp_keys = match asked {
+            RelayOutcome::Done(pq_ohttp_keys) => pq_ohttp_keys,
+            RelayOutcome::Transient(_, reason) =>
+                return Err(anyhow!("No relay returned a usable key configuration list: {reason}")),
+            RelayOutcome::Expired =>
+                return Err(anyhow!("Session expired before its directory was asked for keys")),
+            RelayOutcome::Failed(never) => match never {},
+        };
+        let Some(pq_ohttp_keys) = pq_ohttp_keys else { return Ok(builder) };
+        let builder = builder.with_post_quantum(pq_ohttp_keys);
+        match self.mailroom_manager.post_via_relay(builder, &()).await? {
+            RelayOutcome::Done(builder) => Ok(builder),
+            RelayOutcome::Transient(_, reason) =>
+                Err(anyhow!("No relay stored the post-quantum key message: {reason}")),
+            RelayOutcome::Expired =>
+                Err(anyhow!("Session expired before its key message was stored")),
             RelayOutcome::Failed(e) => Err(e.into()),
         }
     }

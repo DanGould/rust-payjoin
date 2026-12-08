@@ -12,13 +12,13 @@ use std::fmt;
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
-    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, Receiver,
-    UncheckedOriginalPayload,
+    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
+    PqReceiverBuilder, Receiver, ReceiverBuilder, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
     PollingForProposal, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
 };
-use payjoin::OhttpResponse;
+use payjoin::{OhttpResponse, PqOhttpKeys};
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -206,6 +206,59 @@ pub(crate) enum ReceiverKeys {
     PostQuantum(PqKeys),
     /// The receiver offers no keys that this client supports.
     Classic,
+}
+
+/// A receiver asking its directory whether it serves a post-quantum OHTTP
+/// configuration.
+impl RelayExchange for ReceiverBuilder {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = Option<PqOhttpKeys>;
+    type Error = Infallible;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_pq_config_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, Self::Output, Infallible> {
+        match self.process_pq_config_response(body, ctx) {
+            Ok(pq_ohttp_keys) => Processed::Done(pq_ohttp_keys),
+            Err(e) => Processed::retry(self, e),
+        }
+    }
+}
+
+/// A receiver storing its post-quantum key message at the directory. The
+/// builder for its session comes back once it is stored.
+impl RelayExchange for PqReceiverBuilder {
+    type Persister = ();
+    type Ctx = OhttpResponse;
+    type Output = ReceiverBuilder;
+    type Error = payjoin::receive::ProtocolError;
+    type BuildError = payjoin::receive::v2::CreateRequestError;
+
+    fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
+        self.create_key_request(relay).map(|(req, ctx)| (req.into(), ctx))
+    }
+
+    fn process(
+        self,
+        body: &[u8],
+        ctx: OhttpResponse,
+        _: &(),
+    ) -> Processed<Self, ReceiverBuilder, Self::Error> {
+        match self.process_key_response(body, ctx) {
+            Ok(PqKeyPostStep::Stored(builder)) => Processed::Done(builder),
+            Ok(PqKeyPostStep::Retry(builder, e)) => Processed::retry(builder, e),
+            Err(e) => Processed::Fatal(e),
+        }
+    }
 }
 
 impl RelayExchange for PqConfigFetch {
