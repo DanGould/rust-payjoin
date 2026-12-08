@@ -547,8 +547,10 @@ impl InitialReceiveTransition {
     }
 }
 
+/// Holds the post-quantum OHTTP key configuration of the [`OhttpKeys`] it was made with until
+/// [`ReceiverBuilder::post_quantum`] uses it.
 #[derive(Clone, Debug, uniffi::Object)]
-pub struct ReceiverBuilder(payjoin::receive::v2::ReceiverBuilder);
+pub struct ReceiverBuilder(payjoin::receive::v2::ReceiverBuilder, Option<payjoin::PqOhttpKeys>);
 
 /// Primitive representation of a transaction output for the FFI boundary.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, uniffi::Record)]
@@ -681,24 +683,27 @@ impl ReceiverBuilder {
         let parsed_address = payjoin::bitcoin::Address::from_str(address.as_str())
             .map_err(BuildReceiverError::from)?
             .assume_checked();
+        let ohttp_keys = Arc::unwrap_or_clone(ohttp_keys);
+        let pq_ohttp_keys = ohttp_keys.1.clone();
         Ok(Self(
             payjoin::receive::v2::ReceiverBuilder::new(
                 parsed_address,
                 directory,
-                Arc::unwrap_or_clone(ohttp_keys).into(),
+                ohttp_keys.into(),
             )
             .map_err(BuildReceiverError::from)?,
+            pq_ohttp_keys,
         ))
     }
 
     pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {
         let amount = validate_amount_sat(amount_sats)?;
-        Ok(Self(self.0.clone().with_amount(amount)))
+        Ok(Self(self.0.clone().with_amount(amount), self.1.clone()))
     }
 
     pub fn with_expiration(&self, expiration_secs: u64) -> Result<Self, FfiValidationError> {
         let expiration = validate_expiration_secs(expiration_secs)?;
-        Ok(Self(self.0.clone().with_expiration(expiration)))
+        Ok(Self(self.0.clone().with_expiration(expiration), self.1.clone()))
     }
 
     /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
@@ -708,7 +713,21 @@ impl ReceiverBuilder {
     ) -> Result<Self, FeeRateError> {
         let fee_rate = FeeRate::from_sat_per_vb(max_effective_fee_rate_sat_per_vb)
             .ok_or_else(|| FeeRateError::overflow(max_effective_fee_rate_sat_per_vb))?;
-        Ok(Self(self.0.clone().with_max_fee_rate(fee_rate)))
+        Ok(Self(self.0.clone().with_max_fee_rate(fee_rate), self.1.clone()))
+    }
+
+    /// Offer BIP 77's post-quantum layer in this session.
+    ///
+    /// Returns `None` if the [`OhttpKeys`] this builder was made with have no post-quantum
+    /// configuration, because the directory offers none or because they were not decoded from its
+    /// key configuration list. The session can then only be built classic.
+    ///
+    /// The returned [`PqReceiverBuilder`] stores the receiver's key message at the directory and
+    /// then gives back a builder for the session. Senders that don't use the layer can still pay
+    /// its Payjoin URI.
+    pub fn post_quantum(&self) -> Option<Arc<PqReceiverBuilder>> {
+        let pq_ohttp_keys = self.1.clone()?;
+        Some(Arc::new(PqReceiverBuilder(self.0.clone().with_post_quantum(pq_ohttp_keys))))
     }
 
     pub fn build(&self) -> InitialReceiveTransition {
@@ -716,8 +735,68 @@ impl ReceiverBuilder {
     }
 }
 
+/// A receiver session that offers BIP 77's post-quantum layer, before its key message is stored
+/// at the directory.
+///
+/// Returned by [`ReceiverBuilder::post_quantum`]. Nothing is persisted until a session is built,
+/// so an interrupted exchange starts over with a new [`ReceiverBuilder`].
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PqReceiverBuilder(payjoin::receive::v2::PqReceiverBuilder);
+
+/// The outcome of [`PqReceiverBuilder::process_key_response`].
+#[derive(uniffi::Enum)]
+pub enum PqKeyPostStep {
+    /// The directory stored the key message. Sessions this builder builds offer the post-quantum
+    /// layer.
+    Stored { inner: Arc<ReceiverBuilder> },
+    /// The exchange failed in a way another request may cure, such as a server error status or a
+    /// response that failed OHTTP decapsulation, which the relay may have caused. Ask again with
+    /// the same [`PqReceiverBuilder`].
+    Retry { inner: Arc<ProtocolError> },
+}
+
+#[uniffi::export]
+impl PqReceiverBuilder {
+    /// Construct an OHTTP encapsulated POST request that stores the key message at the directory.
+    ///
+    /// The key message is the same every time, so posting it again is harmless.
+    pub fn create_key_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestResponse, ReceiverCreateRequestError> {
+        self.0
+            .create_key_request(ohttp_relay)
+            .map(|(req, ctx)| RequestResponse {
+                request: req.into(),
+                client_response: Arc::new(ctx.into()),
+            })
+            .map_err(Into::into)
+    }
+
+    /// Process the directory's response to the key message request.
+    ///
+    /// An error is fatal: asking again would get the same answer. An error that another request
+    /// may cure is returned in [`PqKeyPostStep::Retry`].
+    pub fn process_key_response(
+        &self,
+        body: &[u8],
+        ctx: &ClientResponse,
+    ) -> Result<PqKeyPostStep, ReceiverError> {
+        use payjoin::receive::v2::PqKeyPostStep as Step;
+        let step = self
+            .0
+            .clone()
+            .process_key_response(body, ctx.into())
+            .map_err(|e| ReceiverError::Protocol(Arc::new(e.into())))?;
+        Ok(match step {
+            Step::Stored(builder) => PqKeyPostStep::Stored { inner: Arc::new(builder.into()) },
+            Step::Retry(_, e) => PqKeyPostStep::Retry { inner: Arc::new(e.into()) },
+        })
+    }
+}
+
 impl From<payjoin::receive::v2::ReceiverBuilder> for ReceiverBuilder {
-    fn from(value: payjoin::receive::v2::ReceiverBuilder) -> Self { Self(value) }
+    fn from(value: payjoin::receive::v2::ReceiverBuilder) -> Self { Self(value, None) }
 }
 
 impl From<ReceiverBuilder> for payjoin::receive::v2::ReceiverBuilder {
