@@ -1,6 +1,7 @@
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use payjoin::bitcoin::consensus::encode::serialize_hex;
@@ -16,8 +17,8 @@ use payjoin::receive::v2::{
 };
 use payjoin::send::v2::{
     replay_event_log as replay_sender_event_log, PendingFallback as SenderPendingFallback,
-    PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
-    WithReplyKey,
+    PollingForProposal, PqConfigFetch, PqKeyFetch, SendSession, Sender, SenderBuilder,
+    SessionOutcome as SenderSessionOutcome, WithReplyKey,
 };
 use payjoin::{ImplementationError, PjParam, Uri};
 use tokio::sync::watch;
@@ -27,7 +28,7 @@ use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
 use crate::app::v2::ohttp::MailroomManager;
-use crate::app::v2::relay_exchange::RelayOutcome;
+use crate::app::v2::relay_exchange::{ReceiverKeys, RelayExchange, RelayOutcome};
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
 use crate::db::Database;
@@ -41,6 +42,71 @@ const W_STATUS: usize = 15;
 
 /// Confirmations required before a receiver session is closed.
 const CLOSE_CONFIRMATIONS: i64 = 1;
+
+/// The least time from the start of one request for the receiver's key
+/// message to the start of the next. The wait is not cut short at the URI's
+/// expiry, so a URI that expires during it is reported expired up to one
+/// interval late, without sending another request.
+const PQ_KEY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Spaces out the requests of a polling loop. Each request starts no sooner
+/// than `interval` after the previous one started, so a request that the
+/// directory held for at least `interval` is followed at once, and one that
+/// it answered sooner is followed after the rest of `interval`.
+struct Pacer {
+    interval: Duration,
+    last_start: Option<tokio::time::Instant>,
+}
+
+impl Pacer {
+    fn new(interval: Duration) -> Self { Self { interval, last_start: None } }
+
+    /// Wait until the next request may start, and count it as started.
+    async fn start(&mut self) {
+        if let Some(last_start) = self.last_start {
+            tokio::time::sleep_until(last_start + self.interval).await;
+        }
+        self.last_start = Some(tokio::time::Instant::now());
+    }
+}
+
+/// How [`poll_key_mailbox`] ended: the outcome of the last request, which is
+/// never an empty key mailbox.
+enum KeyMailboxPoll<N, E> {
+    Progress(N),
+    Transient(String),
+    Expired,
+    Failed(E),
+}
+
+/// Request the receiver's key message with `request` until the answer is
+/// anything but an empty key mailbox. A GET of an empty key mailbox usually
+/// waits at the directory like a proposal poll, but the directory can also
+/// answer 202 at once, so each request starts no sooner than `interval`
+/// after the previous one started.
+async fn poll_key_mailbox<Q, N, S, F, Fut>(
+    interval: Duration,
+    mut state: S,
+    mut request: F,
+) -> Result<KeyMailboxPoll<N, Q::Error>>
+where
+    Q: RelayExchange<Output = OptionalTransitionOutcome<N, S>>,
+    F: FnMut(S) -> Fut,
+    Fut: std::future::Future<Output = Result<RelayOutcome<Q>>>,
+{
+    let mut pacer = Pacer::new(interval);
+    loop {
+        pacer.start().await;
+        state = match request(state).await? {
+            RelayOutcome::Done(OptionalTransitionOutcome::Stasis(next)) => next,
+            RelayOutcome::Done(OptionalTransitionOutcome::Progress(next)) =>
+                return Ok(KeyMailboxPoll::Progress(next)),
+            RelayOutcome::Transient(_, reason) => return Ok(KeyMailboxPoll::Transient(reason)),
+            RelayOutcome::Expired => return Ok(KeyMailboxPoll::Expired),
+            RelayOutcome::Failed(e) => return Ok(KeyMailboxPoll::Failed(e)),
+        };
+    }
+}
 
 /// A wallet transaction that spends a receiver session's original inputs.
 struct FoundResolution {
@@ -520,14 +586,28 @@ impl AppTrait for App {
                 let (sender_state, persister) = match sender_state {
                     Some((sender_state, persister)) => (sender_state, persister),
                     None => {
+                        // Fetch the keys first, so that a fetch that fails
+                        // leaves no session and no locked coins.
+                        let pq_keys = match PqConfigFetch::new(pj_param) {
+                            Some(fetch) => {
+                                let mut interrupt = self.interrupt.clone();
+                                tokio::select! {
+                                    res = self.fetch_pq_keys(fetch) => res?,
+                                    _ = interrupt.changed() => return Err(anyhow!("Interrupted")),
+                                }
+                            }
+                            None => ReceiverKeys::Classic,
+                        };
                         let psbt = self.create_original_psbt(&address, amount, fee_rate)?;
+                        let mut builder =
+                            SenderBuilder::from_parts(psbt, pj_param, &address, Some(amount));
+                        if let ReceiverKeys::PostQuantum(keys) = pq_keys {
+                            builder = builder.with_pq_keys(keys)?;
+                        }
                         let persister =
                             SenderPersister::new(self.db.clone(), bip21, receiver_pubkey)?;
                         persister.print("Session established");
-                        let sender =
-                            SenderBuilder::from_parts(psbt, pj_param, &address, Some(amount))
-                                .build_recommended(fee_rate)?
-                                .save(&persister)?;
+                        let sender = builder.build_recommended(fee_rate)?.save(&persister)?;
 
                         (SendSession::WithReplyKey(sender), persister)
                     }
@@ -1034,6 +1114,44 @@ impl App {
         }
     }
 
+    /// Fetch the post-quantum keys of a receiver from its directory: first the
+    /// directory's post-quantum OHTTP key configurations, then the key message
+    /// until the receiver has stored it. The configurations are held only
+    /// here, so another run fetches them again.
+    ///
+    /// An error means nothing was sent to the receiver. It never falls back to
+    /// classic BIP 77, since that would let a relay or the directory decide
+    /// that the session is.
+    async fn fetch_pq_keys(&self, fetch: PqConfigFetch) -> Result<ReceiverKeys> {
+        let failed = |reason: String| {
+            anyhow!("Could not fetch the receiver's post-quantum keys: {reason}. Nothing was sent.")
+        };
+        let expired = || failed("the Payjoin URI has expired".to_owned());
+        let fetch = match self.mailroom_manager.post_via_relay(fetch, &()).await? {
+            RelayOutcome::Done(fetch) => fetch,
+            RelayOutcome::Transient(_, reason) => return Err(failed(reason)),
+            RelayOutcome::Expired => return Err(expired()),
+            RelayOutcome::Failed(never) => match never {},
+        };
+        let polled = poll_key_mailbox(PQ_KEY_POLL_INTERVAL, fetch, |fetch: PqKeyFetch| {
+            self.mailroom_manager.post_via_relay(fetch, &())
+        })
+        .await?;
+        match polled {
+            KeyMailboxPoll::Progress(keys) => {
+                println!("{}", match &keys {
+                    ReceiverKeys::PostQuantum(_) => "Fetched the receiver's post-quantum keys.",
+                    ReceiverKeys::Classic =>
+                        "The receiver's post-quantum keys use an unsupported suite. Continuing without them.",
+                });
+                Ok(keys)
+            }
+            KeyMailboxPoll::Transient(reason) => Err(failed(reason)),
+            KeyMailboxPoll::Expired => Err(expired()),
+            KeyMailboxPoll::Failed(e) => Err(failed(e.to_string())),
+        }
+    }
+
     async fn get_proposed_payjoin_psbt(
         &self,
         sender: Sender<PollingForProposal>,
@@ -1415,6 +1533,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::Instant;
+
     use super::*;
 
     fn stats(successes: u64, failures: u64) -> RelayStats {
@@ -1445,5 +1565,118 @@ mod tests {
         assert_eq!(format_age(Some(now - 3 * 24 * 60 * 60), now), "3d ago");
         // A timestamp in the future, e.g. after a clock change.
         assert_eq!(format_age(Some(now + 10), now), "0s ago");
+    }
+
+    /// A key mailbox query whose state counts the requests made. The tests
+    /// answer in place of a relay, so it never builds or processes one.
+    struct MockKeyQuery;
+
+    impl RelayExchange for MockKeyQuery {
+        type Persister = ();
+        type Ctx = ();
+        type Output = OptionalTransitionOutcome<&'static str, usize>;
+        type Error = &'static str;
+        type BuildError = payjoin::send::v2::CreateRequestError;
+
+        fn build(
+            &self,
+            _: &str,
+        ) -> std::result::Result<(relay_exchange::RelayRequest, ()), Self::BuildError> {
+            unreachable!("the tests answer without a relay")
+        }
+
+        fn process(
+            self,
+            _: &[u8],
+            _: (),
+            _: &(),
+        ) -> relay_exchange::Processed<Self, Self::Output, Self::Error> {
+            unreachable!("the tests answer without a relay")
+        }
+    }
+
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Poll a mock key mailbox. `answer` gets the number of the request,
+    /// counted from 0, and its answer arrives `hold` after the request
+    /// starts. Returns the outcome, the start of each request and the time
+    /// the poll returned, all on tokio's clock.
+    async fn poll_mock(
+        hold: Duration,
+        answer: impl Fn(usize) -> Result<RelayOutcome<MockKeyQuery>>,
+    ) -> (Result<KeyMailboxPoll<&'static str, &'static str>>, Vec<Instant>, Instant) {
+        let starts = std::cell::RefCell::new(Vec::new());
+        let (starts_ref, answer) = (&starts, &answer);
+        let polled = poll_key_mailbox(INTERVAL, 0, move |n| {
+            starts_ref.borrow_mut().push(Instant::now());
+            async move {
+                tokio::time::sleep(hold).await;
+                answer(n)
+            }
+        })
+        .await;
+        (polled, starts.into_inner(), Instant::now())
+    }
+
+    /// Four empty mailboxes, then the key message.
+    fn empty_four_times(n: usize) -> Result<RelayOutcome<MockKeyQuery>> {
+        Ok(RelayOutcome::Done(match n {
+            0..4 => OptionalTransitionOutcome::Stasis(n + 1),
+            _ => OptionalTransitionOutcome::Progress("keys"),
+        }))
+    }
+
+    fn gaps(starts: &[Instant]) -> Vec<Duration> {
+        starts.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// Repeated 202 answers that come back at once, as when the directory
+    /// cannot hold the request, are spaced out by the interval.
+    #[tokio::test(start_paused = true)]
+    async fn prompt_empty_mailbox_answers_are_paced() {
+        let (polled, starts, _) = poll_mock(Duration::ZERO, empty_four_times).await;
+        assert!(matches!(polled, Ok(KeyMailboxPoll::Progress("keys"))));
+        assert_eq!(gaps(&starts), [INTERVAL; 4]);
+    }
+
+    /// Answers the directory held for longer than the interval are followed
+    /// at once.
+    #[tokio::test(start_paused = true)]
+    async fn held_empty_mailbox_answers_add_no_wait() {
+        let hold = INTERVAL * 3 / 2;
+        let (polled, starts, _) = poll_mock(hold, empty_four_times).await;
+        assert!(matches!(polled, Ok(KeyMailboxPoll::Progress("keys"))));
+        assert_eq!(gaps(&starts), [hold; 4]);
+    }
+
+    /// Every answer but an empty mailbox ends the poll as soon as it arrives.
+    #[tokio::test(start_paused = true)]
+    async fn other_answers_end_the_poll_at_once() {
+        type Answer = fn() -> Result<RelayOutcome<MockKeyQuery>>;
+        let answers: [(&str, Answer); 5] = [
+            ("progress", || Ok(RelayOutcome::Done(OptionalTransitionOutcome::Progress("keys")))),
+            ("transient", || Ok(RelayOutcome::Transient(MockKeyQuery, "no relay".to_owned()))),
+            ("expired", || Ok(RelayOutcome::Expired)),
+            ("failed", || Ok(RelayOutcome::Failed("fatal"))),
+            ("error", || Err(anyhow!("storage"))),
+        ];
+        for (name, last) in answers {
+            let (polled, starts, returned) = poll_mock(Duration::ZERO, |n| match n {
+                0 => Ok(RelayOutcome::Done(OptionalTransitionOutcome::Stasis(1))),
+                _ => last(),
+            })
+            .await;
+            assert_eq!(gaps(&starts), [INTERVAL], "{name}");
+            assert_eq!(returned, starts[1], "{name}");
+            let ended = match polled {
+                Ok(KeyMailboxPoll::Progress("keys")) => "progress",
+                Ok(KeyMailboxPoll::Transient(reason)) if reason == "no relay" => "transient",
+                Ok(KeyMailboxPoll::Expired) => "expired",
+                Ok(KeyMailboxPoll::Failed("fatal")) => "failed",
+                Err(e) if e.to_string() == "storage" => "error",
+                _ => "something else",
+            };
+            assert_eq!(ended, name);
+        }
     }
 }
