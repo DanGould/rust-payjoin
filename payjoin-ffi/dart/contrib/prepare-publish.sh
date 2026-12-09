@@ -84,6 +84,20 @@ EOF
         printf '%s comes from %s, not crates.io\n' "$dep" "$revision" \
             >>"$stage/UNPUBLISHED_CORE"
     done < <(sort -u <<<"$siblings")
+    # The pinned revision builds against unreleased bitcoin-hpke and
+    # bitcoin-ohttp through the workspace's patch table, which the staged
+    # crate does not see, so it carries the same pins.
+    cat >>"$stage/native/Cargo.toml" <<'EOF'
+
+# Added by prepare-publish.sh --core-from-revision.
+[patch.crates-io.bitcoin-hpke]
+git = "https://github.com/payjoin/bitcoin-hpke"
+rev = "56266619ea706cd87e644b77b2c38a1c6eca907c"
+
+[patch.crates-io.bitcoin-ohttp]
+git = "https://github.com/payjoin/ohttp"
+rev = "3e4eef158662b267de4f52a3f8d61b6dc488efe5"
+EOF
 fi
 
 # Ship the dependency graph this release was tested against; hook/build.dart
