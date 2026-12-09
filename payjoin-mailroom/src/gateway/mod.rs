@@ -17,6 +17,8 @@ use tracing::{error, warn};
 
 use crate::directory::BoxError;
 
+pub mod upstream;
+
 /// Bytes that encapsulating a response adds to the bhttp message: the
 /// response nonce, max(Nn, Nk) = 32 for ChaCha20Poly1305, and the 16-byte
 /// AEAD tag.
@@ -31,6 +33,9 @@ pub(crate) enum Padding {
     /// an error, never a truncation: truncated bhttp decrypts fine but cannot
     /// be parsed by the client.
     Exactly(usize),
+    /// The encapsulated response is the smallest power of two that holds it,
+    /// and at least `min` bytes, so a relay learns only its size class.
+    PowerOfTwo { min: usize },
 }
 
 impl Padding {
@@ -39,6 +44,10 @@ impl Padding {
     fn padded_len(self, bhttp_len: usize) -> Option<usize> {
         match self {
             Padding::Exactly(len) => (bhttp_len <= len).then_some(len),
+            Padding::PowerOfTwo { min } => {
+                let wire = bhttp_len.checked_add(RESPONSE_ENCAPSULATION_OVERHEAD)?.max(min);
+                Some(wire.checked_next_power_of_two()? - RESPONSE_ENCAPSULATION_OVERHEAD)
+            }
         }
     }
 }
@@ -192,12 +201,27 @@ pub(crate) fn ohttp_keys_response(ohttp: &ohttp::Server) -> Result<Response<Body
 ///
 /// A relay forwards to a gateway only if this lists a purpose the relay
 /// accepts, so `body` decides which relays will carry the gateway's
-/// traffic.
+/// traffic. Build it with [`encode_allowed_purpose`].
 pub(crate) fn allowed_purposes_response(body: Bytes) -> Response<Body> {
     let mut res = Response::new(Body::from(body));
     res.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ohttp-allowed-purposes"));
     res
+}
+
+/// Encode a single purpose as an `allowed_purposes` body: a big-endian u16
+/// count of entries, then each entry as a u8 length and its bytes.
+pub(crate) fn encode_allowed_purpose(
+    purpose: &[u8],
+) -> Result<Bytes, crate::ohttp_relay::InvalidPurpose> {
+    let len = u8::try_from(purpose.len())
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or(crate::ohttp_relay::InvalidPurpose(purpose.len()))?;
+    let mut body = 1u16.to_be_bytes().to_vec();
+    body.push(len);
+    body.extend_from_slice(purpose);
+    Ok(body.into())
 }
 
 /// The response refusing a request whose key configuration the gateway
@@ -233,5 +257,28 @@ mod tests {
 
         let too_large = Response::new(Body::from(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES + 1]));
         assert!(encode_bhttp_response(too_large, padding).await.is_err());
+    }
+
+    #[test]
+    fn power_of_two_padding_rounds_the_encapsulated_size_up() {
+        let padding = Padding::PowerOfTwo { min: 8192 };
+        let wire =
+            |bhttp_len| padding.padded_len(bhttp_len).unwrap() + RESPONSE_ENCAPSULATION_OVERHEAD;
+        assert_eq!(wire(0), 8192);
+        assert_eq!(wire(8192 - RESPONSE_ENCAPSULATION_OVERHEAD), 8192);
+        assert_eq!(wire(8192 - RESPONSE_ENCAPSULATION_OVERHEAD + 1), 16384);
+        assert_eq!(wire(100_000), 131_072);
+        assert_eq!(padding.padded_len(usize::MAX), None);
+    }
+
+    #[test]
+    fn allowed_purpose_encoding_matches_the_bip77_answer() {
+        assert_eq!(
+            encode_allowed_purpose(crate::ohttp_relay::MAGIC_BIP77_PURPOSE).unwrap().as_ref(),
+            b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e"
+        );
+        assert!(encode_allowed_purpose(b"").is_err());
+        assert!(encode_allowed_purpose(&[b'a'; 256]).is_err());
+        assert!(encode_allowed_purpose(&[b'a'; 255]).is_ok());
     }
 }

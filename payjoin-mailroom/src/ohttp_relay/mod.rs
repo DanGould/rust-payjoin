@@ -4,8 +4,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-pub(crate) use gateway_prober::Prober;
 pub use gateway_prober::{AllowedPurposes, InvalidPurpose};
+pub(crate) use gateway_prober::{Prober, MAGIC_BIP77_PURPOSE};
 pub use gateway_uri::GatewayUri;
 use http::uri::Authority;
 use http_body_util::combinators::BoxBody;
