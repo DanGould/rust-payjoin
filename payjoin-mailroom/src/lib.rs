@@ -374,7 +374,7 @@ fn relay_purposes(config: &Config) -> anyhow::Result<crate::ohttp_relay::Allowed
 /// Resolves on SIGINT or SIGTERM, the signals a terminal and systemd use to
 /// stop the service. Returning from the serve loop instead of dying in the
 /// default handler gives the weekly buckets a chance to reach disk.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let interrupt = tokio::signal::ctrl_c();
     #[cfg(unix)]
     let terminate = async {
@@ -420,7 +420,7 @@ async fn init_directory(
     let db = crate::db::MetricsDb::new(crate::db::DbServiceAdapter::new(files_db), metrics.clone());
 
     let ohttp_keys_dir = config.storage_dir.join("ohttp-keys");
-    let ohttp_config = init_ohttp_config(&ohttp_keys_dir)?;
+    let ohttp_config = crate::key_config::read_or_create_server_config(&ohttp_keys_dir)?;
 
     let v1 = if config.v1.is_some() {
         #[cfg(feature = "access-control")]
@@ -536,20 +536,6 @@ async fn load_address_cache(
                 info!("Loaded {count} blocked addresses from cache");
             }
             Err(e) => tracing::warn!("Failed to load address cache: {e}"),
-        }
-    }
-}
-
-fn init_ohttp_config(
-    ohttp_keys_dir: &std::path::Path,
-) -> anyhow::Result<crate::key_config::ServerKeyConfig> {
-    std::fs::create_dir_all(ohttp_keys_dir)?;
-    match crate::key_config::read_server_config(ohttp_keys_dir) {
-        Ok(config) => Ok(config),
-        Err(_) => {
-            let config = crate::key_config::gen_ohttp_server_config()?;
-            crate::key_config::persist_new_key_config(config.clone(), ohttp_keys_dir)?;
-            Ok(config)
         }
     }
 }

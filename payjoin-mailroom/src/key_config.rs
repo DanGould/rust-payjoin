@@ -69,6 +69,20 @@ pub fn read_server_config(dir: &Path) -> Result<ServerKeyConfig> {
     Ok(ServerKeyConfig { ikm, server: ohttp::Server::new(server_config)? })
 }
 
+/// Read the server configuration in `dir`, or generate one and persist it
+/// there if none can be read, creating `dir` if needed.
+pub fn read_or_create_server_config(dir: &Path) -> Result<ServerKeyConfig> {
+    fs::create_dir_all(dir)?;
+    match read_server_config(dir) {
+        Ok(config) => Ok(config),
+        Err(_) => {
+            let config = gen_ohttp_server_config()?;
+            persist_new_key_config(config.clone(), dir)?;
+            Ok(config)
+        }
+    }
+}
+
 /// Get the path to the key configuration file
 /// For now, default to [KEY_ID].ikm.
 /// In the future this might be able to save multiple keys named by KeyId.

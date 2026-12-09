@@ -145,6 +145,13 @@ protocol's traffic can list its purposes under `extra_allowed_purposes` in the
 protocol then shares the relay, so each protocol's users blend in with the
 others'.
 
+## OHTTP Gateway for Other APIs
+
+This package also builds `ohttp-gateway`, which puts an existing HTTP API,
+such as a block explorer, behind OHTTP relays by forwarding to it. See
+[`ohttp-gateway/README.md`](ohttp-gateway/README.md) to run it and
+[`ohttp-gateway/SPEC.md`](ohttp-gateway/SPEC.md) for what it forwards.
+
 ## Access Control
 
 Build with `--features access-control` to enable:

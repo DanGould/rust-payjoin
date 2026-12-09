@@ -18,7 +18,8 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use tracing::warn;
+use tokio_listener::{Listener, ListenerAddress, SystemOptions, UserOptions};
+use tracing::{info, warn};
 
 use super::{status_response, Padding};
 use crate::directory::BoxError;
@@ -366,6 +367,21 @@ impl Gateway {
         }
         Ok(response)
     }
+}
+
+/// Serve `gateway` on `address` until SIGINT or SIGTERM.
+pub async fn serve(gateway: Gateway, address: &ListenerAddress) -> anyhow::Result<()> {
+    // Back off on EMFILE instead of treating it as fatal, which would leave
+    // the accept loop hung.
+    let mut system_options = SystemOptions::default();
+    system_options.sleep_on_errors = true;
+    let listener = Listener::bind(address, &system_options, &UserOptions::default()).await?;
+    info!("OHTTP gateway listening on {:?}", listener.local_addr());
+    tokio::select! {
+        served = axum::serve(listener, gateway.router()) => served?,
+        () = crate::shutdown_signal() => info!("Shutdown signal received"),
+    }
+    Ok(())
 }
 
 /// Why `path` could be read differently by the gateway and the upstream,

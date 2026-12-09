@@ -12,6 +12,7 @@ categories = [
 license = "MITNFA"
 edition = "2024"
 rust-version = "1.85.0"
+default-run = "payjoin-mailroom"
 
 [features]
 default = ["bootstrap"]
