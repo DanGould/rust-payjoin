@@ -43,6 +43,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod directory;
+pub mod gateway;
 pub mod heartbeat;
 pub mod key_config;
 pub mod metrics;

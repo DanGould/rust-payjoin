@@ -6,12 +6,13 @@ use std::task::{Context, Poll};
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE};
-use axum::http::{Method, Request, Response, StatusCode, Uri};
+use axum::http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use payjoin::directory::{ShortId, ShortIdError, ENCAPSULATED_MESSAGE_BYTES};
 use tracing::{error, warn};
 
 use crate::db::{Db, Error as DbError, SendableError};
+use crate::gateway::{self, Padding};
 use crate::ohttp_relay::SentinelTag;
 
 const CHACHA20_POLY1305_NONCE_LEN: usize = 32; // chacha20poly1305 n_k
@@ -29,26 +30,7 @@ const BHTTP_RES_FRAMING_BYTES: usize = 1 + 2 + 1 + 2 + 1;
 /// The largest mailbox payload the gateway can hand back. Every gateway
 /// response is padded to exactly [`BHTTP_REQ_BYTES`], so a larger payload
 /// could be stored but never retrieved intact.
-const MAX_MAILBOX_PAYLOAD_BYTES: usize = BHTTP_REQ_BYTES - BHTTP_RES_FRAMING_BYTES;
-
-/// The status of the response the gateway encapsulated, kept as an
-/// extension on the outer response. Extensions are never written to the
-/// wire, so the relay does not learn it.
-#[derive(Clone, Copy, Debug)]
-struct InnerStatus(StatusCode);
-
-/// Reads the status the OHTTP gateway encapsulated in a response.
-pub(crate) trait GatewayResponseExt {
-    /// The status inside the encapsulated response, or `None` if this is
-    /// not an encapsulated gateway response.
-    fn inner_status(&self) -> Option<StatusCode>;
-}
-
-impl<B> GatewayResponseExt for Response<B> {
-    fn inner_status(&self) -> Option<StatusCode> {
-        self.extensions().get::<InnerStatus>().map(|s| s.0)
-    }
-}
+pub(crate) const MAX_MAILBOX_PAYLOAD_BYTES: usize = BHTTP_REQ_BYTES - BHTTP_RES_FRAMING_BYTES;
 
 const V1_REJECT_RES_JSON: &str =
     r#"{{"errorCode": "original-psbt-rejected", "message": "Body is not a string"}}"#;
@@ -217,73 +199,23 @@ impl<D: Db> Service<D> {
         }
     }
 
-    /// Handle an encapsulated OHTTP request and return an encapsulated response
-    ///
-    /// Errors before decapsulation are sent without protection, since there
-    /// is no key to encapsulate them with. Every error after it is sent in
-    /// the encapsulated response, as RFC 9458 section 5.2 requires, so the
-    /// client can tell it came from the directory and not the relay.
+    /// Handle an encapsulated OHTTP request and return an encapsulated
+    /// response, padded to [`BHTTP_REQ_BYTES`] so every mailbox response
+    /// looks the same size to the relay.
     async fn handle_ohttp_gateway<B>(&self, body: B) -> Result<Response<Body>, HandlerError>
     where
         B: axum::body::HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        let ohttp_body = body
-            .collect()
-            .await
-            .map_err(|e| HandlerError::BadRequest(anyhow::anyhow!(e.into())))?
-            .to_bytes();
-
-        // Decapsulate OHTTP request
-        let (bhttp_req, res_ctx) = self
-            .ohttp
-            .decapsulate(&ohttp_body)
-            .map_err(|e| HandlerError::OhttpKeyRejection(e.into()))?;
-
-        let response =
-            self.handle_bhttp_request(bhttp_req).await.unwrap_or_else(|e| e.to_response());
-
-        // Encapsulate OHTTP response. A response too large to encode is
-        // replaced by the error, which always fits.
-        let status = response.status();
-        let (status, bhttp_bytes) = match encode_bhttp_response(response).await {
-            Ok(bytes) => (status, bytes),
-            Err(e) => {
-                let response = e.to_response();
-                (response.status(), encode_bhttp_response(response).await?)
-            }
-        };
-        let ohttp_res = res_ctx
-            .encapsulate(&bhttp_bytes)
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-        assert!(ohttp_res.len() == ENCAPSULATED_MESSAGE_BYTES, "Unexpected OHTTP response size");
-        let mut response = Response::new(full(ohttp_res));
-        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("message/ohttp-res"));
-        response.extensions_mut().insert(InnerStatus(status));
-        Ok(response)
-    }
-
-    /// Parse a decapsulated bhttp request and handle it.
-    async fn handle_bhttp_request(
-        &self,
-        bhttp_req: Vec<u8>,
-    ) -> Result<Response<Body>, HandlerError> {
-        let mut cursor = std::io::Cursor::new(bhttp_req);
-        let req = bhttp::Message::read_bhttp(&mut cursor)
-            .map_err(|e| HandlerError::BadRequest(e.into()))?;
-        let uri = Uri::builder()
-            .scheme(req.control().scheme().unwrap_or_default())
-            .authority(req.control().authority().unwrap_or_default())
-            .path_and_query(req.control().path().unwrap_or_default())
-            .build()?;
-        let body = req.content().to_vec();
-        let mut http_req =
-            Request::builder().uri(uri).method(req.control().method().unwrap_or_default());
-        for header in req.header().fields() {
-            http_req = http_req.header(header.name(), header.value())
-        }
-        let request = http_req.body(full(body))?;
-        self.handle_decapsulated_request(request).await
+        Ok(gateway::handle_encapsulated(
+            &self.ohttp,
+            Padding::Exactly(BHTTP_REQ_BYTES),
+            body,
+            |req| async move {
+                self.handle_decapsulated_request(req).await.unwrap_or_else(|e| e.to_response())
+            },
+        )
+        .await)
     }
 
     async fn handle_decapsulated_request(
@@ -416,14 +348,8 @@ impl<D: Db> Service<D> {
     }
 
     async fn get_ohttp_keys(&self) -> Result<Response<Body>, HandlerError> {
-        let ohttp_keys = self
-            .ohttp
-            .config()
-            .encode()
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-        let mut res = Response::new(full(ohttp_keys));
-        res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/ohttp-keys"));
-        Ok(res)
+        gateway::ohttp_keys_response(&self.ohttp)
+            .map_err(|e| HandlerError::InternalServerError(e.into()))
     }
 
     async fn get_ohttp_allowed_purposes(&self) -> Response<Body> {
@@ -433,12 +359,9 @@ impl<D: Db> Service<D> {
         // The string is just "BIP77" followed by a UUID, that signals to relays
         // that this OHTTP gateway will accept any requests associated with this
         // purpose.
-        let mut res = Response::new(full(Bytes::from_static(
+        gateway::allowed_purposes_response(Bytes::from_static(
             b"\x00\x01\x2aBIP77 454403bb-9f7b-4385-b31f-acd2dae20b7e",
-        )));
-        res.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ohttp-allowed-purposes"));
-        res
+        ))
     }
 
     async fn health_check(&self) -> Result<Response<Body>, HandlerError> {
@@ -479,37 +402,6 @@ fn handle_db_error<E: SendableError>(e: DbError<E>) -> HandlerError {
     }
 }
 
-/// Encode a handler's response as the bhttp message the gateway
-/// encapsulates, padded to exactly [`BHTTP_REQ_BYTES`].
-///
-/// A response that does not fit is an error rather than being cut off:
-/// truncated bhttp decrypts fine but cannot be parsed by the client.
-async fn encode_bhttp_response(response: Response<Body>) -> Result<Vec<u8>, HandlerError> {
-    let (parts, body) = response.into_parts();
-    let mut bhttp_res = bhttp::Message::response(
-        bhttp::StatusCode::try_from(parts.status.as_u16())
-            .map_err(|e| HandlerError::InternalServerError(e.into()))?,
-    );
-    for (name, value) in parts.headers.iter() {
-        bhttp_res.put_header(name.as_str(), value.to_str().unwrap_or_default());
-    }
-    let full_body =
-        body.collect().await.map_err(|e| HandlerError::InternalServerError(e.into()))?.to_bytes();
-    bhttp_res.write_content(&full_body);
-    let mut bhttp_bytes = Vec::new();
-    bhttp_res
-        .write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_bytes)
-        .map_err(|e| HandlerError::InternalServerError(e.into()))?;
-    if bhttp_bytes.len() > BHTTP_REQ_BYTES {
-        return Err(HandlerError::InternalServerError(anyhow::anyhow!(
-            "bhttp response of {} bytes does not fit in {BHTTP_REQ_BYTES}",
-            bhttp_bytes.len()
-        )));
-    }
-    bhttp_bytes.resize(BHTTP_REQ_BYTES, 0);
-    Ok(bhttp_bytes)
-}
-
 fn landing_page_html() -> String {
     const TEMPLATE: &str = include_str!("../static/index.html");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -534,7 +426,6 @@ enum HandlerError {
     InternalServerError(anyhow::Error),
     ServiceUnavailable(anyhow::Error),
     SenderGone(anyhow::Error),
-    OhttpKeyRejection(anyhow::Error),
     BadRequest(anyhow::Error),
     /// V1 PSBT rejected — returns the BIP78 `original-psbt-rejected` error.
     V1PsbtRejected(anyhow::Error),
@@ -557,14 +448,6 @@ impl HandlerError {
             HandlerError::SenderGone(e) => {
                 warn!("Sender gone: {}", e);
                 *res.status_mut() = StatusCode::GONE
-            }
-            HandlerError::OhttpKeyRejection(e) => {
-                const OHTTP_KEY_REJECTION_RES_JSON: &str = r#"{"type":"https://iana.org/assignments/http-problem-types#ohttp-key", "title": "key identifier unknown"}"#;
-                warn!("Bad request: Key configuration rejected: {}", e);
-                *res.status_mut() = StatusCode::BAD_REQUEST;
-                res.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/problem+json"));
-                *res.body_mut() = full(OHTTP_KEY_REJECTION_RES_JSON);
             }
             HandlerError::BadRequest(e) => {
                 warn!("Bad request: {}", e);
@@ -662,6 +545,7 @@ mod tests {
 
     use super::*;
     use crate::db::FilesDb;
+    use crate::gateway::GatewayResponseExt;
     use crate::ohttp_relay::SentinelTag;
 
     async fn test_service(v1: Option<V1>) -> Service<FilesDb> {
@@ -885,21 +769,6 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("ohttp-key"), "unexpected body: {body}");
-    }
-
-    /// Pins `MAX_MAILBOX_PAYLOAD_BYTES` to the bhttp framing: the largest
-    /// payload fits exactly, one byte more is an error, not a truncation.
-    #[tokio::test]
-    async fn oversized_bhttp_response_is_an_error() {
-        let fits = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES]));
-        let encoded = encode_bhttp_response(fits).await.expect("largest payload fits");
-        assert_eq!(encoded.len(), BHTTP_REQ_BYTES);
-
-        let too_large = Response::new(full(vec![0u8; MAX_MAILBOX_PAYLOAD_BYTES + 1]));
-        assert!(matches!(
-            encode_bhttp_response(too_large).await,
-            Err(HandlerError::InternalServerError(_))
-        ));
     }
 
     #[tokio::test]

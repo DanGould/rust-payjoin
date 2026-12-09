@@ -3,7 +3,7 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 
-use crate::directory::GatewayResponseExt;
+use crate::gateway::GatewayResponseExt;
 use crate::metrics::MetricsService;
 
 #[cfg(feature = "access-control")]
