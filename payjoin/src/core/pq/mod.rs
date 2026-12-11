@@ -57,8 +57,8 @@ pub(crate) const INFO_B_PQ: &[u8] = b"PjV2PqMsgB";
 const INFO_INNER_A: &[u8] = b"PjV2PqInnerA";
 /// The exporter context of the reply PSK, which is also its `psk_id`.
 const EXPORT_INNER_B: &[u8] = b"PjV2PqInnerB";
-const INFO_KEY_ID: &[u8] = b"PjV2PqKeyId";
-const INFO_KEY_MESSAGE: &[u8] = b"PjV2PqKey";
+const INFO_KEY_MAILBOX: &[u8] = b"PjV2PqKeyMailbox";
+const INFO_KEY_MESSAGE: &[u8] = b"PjV2PqKeyMessage";
 const TWEAK_TAG: &[u8] = b"PjV2PqTweak";
 
 /// KEM ID of ML-KEM-768 (draft-ietf-hpke-pq).
@@ -131,7 +131,7 @@ fn key_message_prk(receiver_key: &HpkePublicKey) -> [u8; 32] {
 #[allow(dead_code)]
 pub(crate) fn key_mailbox_id(receiver_key: &HpkePublicKey) -> crate::uri::ShortId {
     let mut id = [0u8; 8];
-    hkdf_expand(&key_message_prk(receiver_key), INFO_KEY_ID, &mut id);
+    hkdf_expand(&key_message_prk(receiver_key), INFO_KEY_MAILBOX, &mut id);
     crate::uri::ShortId(id)
 }
 
