@@ -77,8 +77,8 @@ rpchost = "http://localhost:18443/wallet/sender"
 
 # For v2, our config also requires a payjoin directory server and OHTTP relay
 [v2]
-pj_directories = ["https://payjo.in", "https://lets.payjo.in"]
-ohttp_relays = ["https://pj.benalleng.com", "https://pj.bobspacebkk.com", "https://payjoin.achow101.com"]
+pj_directories = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
+ohttp_relays = ["https://pj.benalleng.com", "https://payjoin.achow101.com"]
 ```
 
 #### `receiver/config.toml`
@@ -92,8 +92,8 @@ rpchost = "http://localhost:18443/wallet/receiver"
 
 # For v2, our config also requires a payjoin directory server and OHTTP relay
 [v2]
-pj_directories = ["https://payjo.in", "https://lets.payjo.in"]
-ohttp_relays = ["https://pj.benalleng.com", "https://pj.bobspacebkk.com", "https://payjoin.achow101.com"]
+pj_directories = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
+ohttp_relays = ["https://pj.benalleng.com", "https://payjoin.achow101.com"]
 ```
 
 Now, the receiver must generate an address to receive the payment. The format is:
@@ -147,6 +147,8 @@ Sender and receiver state is saved to a database in the directory from which `pa
 ### OHTTP relays
 
 Each v2 request goes to one of the configured `ohttp_relays`, picked at random. If that relay fails, `payjoin-cli` tries the others in random order. When every relay has failed, it stops the session and tells you to try again later with `payjoin-cli resume`. The database counts the successes and failures of each relay. A request succeeds when the relay returns OHTTP keys or a reply that passes OHTTP decryption, which a relay cannot forge, whether the session accepts the reply or rejects it. A request fails on a connection error, an HTTP error status, no complete answer within 60 seconds, or 10 seconds for a key fetch, an unreadable response, a response longer than an OHTTP response can be, or a reply that fails OHTTP decryption, and the next relay is tried. A reply that passes OHTTP decryption came from the directory, so when the session rejects it as transient, `payjoin-cli` stops the session the same way instead of trying the other relays. OHTTP keys from an `https` directory come through a TLS tunnel the relay cannot change, so when the directory answers with an error or keys that do not decode, the relay counts as successful and `payjoin-cli` gives up on that directory instead of trying the other relays. Run `payjoin-cli relay-stats` to see the counts, and consider removing a relay that fails much more often than the rest. When every relay fails at once, the cause is more likely your network connection or the directory than the relays. The 60 second limit leaves room for the 30 seconds BIP 77 says a directory should hold a poll on an empty mailbox.
+
+Do not list a relay run by the operator of one of your `pj_directories`, because a session through that relay to that directory shows that operator both your IP address and your mailbox.
 
 ## Usage
 
