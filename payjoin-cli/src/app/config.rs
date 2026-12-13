@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use config::builder::DefaultState;
@@ -103,6 +103,19 @@ impl Config {
     }
 
     pub(crate) fn new(cli: &Cli) -> Result<Self, ConfigError> {
+        let global_config_path =
+            dirs::config_dir().map(|dir| dir.join(CONFIG_DIR).join("config.toml"));
+        Self::with_config_files(cli, global_config_path, Path::new("config.toml"))
+    }
+
+    /// Build the configuration from defaults, then the global config file,
+    /// then the local config file, then command line arguments, each
+    /// overriding the ones before it.
+    fn with_config_files(
+        cli: &Cli,
+        global_config_path: Option<PathBuf>,
+        local_config_path: &Path,
+    ) -> Result<Self, ConfigError> {
         let mut config = config::Config::builder();
         config = add_bitcoind_defaults(config, cli)?;
         config = add_common_defaults(config, cli)?;
@@ -138,8 +151,7 @@ impl Config {
         let mut config_file_found = false;
         let mut config_file_paths = Vec::new();
 
-        if let Some(config_dir) = dirs::config_dir() {
-            let global_config_path = config_dir.join(CONFIG_DIR).join("config.toml");
+        if let Some(global_config_path) = global_config_path {
             if global_config_path.exists() {
                 config_file_found = true;
             }
@@ -147,12 +159,18 @@ impl Config {
             config = config.add_source(File::from(global_config_path).required(false));
         }
 
-        let local_config_path = std::path::Path::new("config.toml");
         if local_config_path.exists() {
             config_file_found = true;
         }
-        config_file_paths.push("config.toml (current directory)".to_string());
-        config = config.add_source(File::new("config.toml", FileFormat::Toml).required(false));
+        let local_config_label = if local_config_path.is_relative() {
+            format!("{} (current directory)", local_config_path.display())
+        } else {
+            local_config_path.display().to_string()
+        };
+        config_file_paths.push(local_config_label);
+        config = config.add_source(
+            File::from(local_config_path.to_path_buf()).format(FileFormat::Toml).required(false),
+        );
         let built_config = config.build()?;
 
         let mut config = Config {
@@ -517,5 +535,121 @@ mod v2_tests {
                 "https://pj.bobspacebkk.com/",
             ]
         );
+    }
+
+    /// The global and local `config.toml` files of one test, both absent
+    /// until written.
+    struct ConfigFiles {
+        dir: tempfile::TempDir,
+    }
+
+    impl ConfigFiles {
+        fn new() -> Self { Self { dir: tempfile::tempdir().unwrap() } }
+
+        fn global(&self) -> PathBuf { self.dir.path().join("global.toml") }
+
+        fn local(&self) -> PathBuf { self.dir.path().join("local.toml") }
+
+        fn v2(&self, cli_args: &[&str]) -> V2Config {
+            let cli = Cli::parse_from(
+                ["payjoin-cli", "--bip77"].iter().chain(cli_args).chain(&["receive", "50000"]),
+            );
+            Config::with_config_files(&cli, Some(self.global()), &self.local())
+                .unwrap()
+                .v2()
+                .unwrap()
+                .clone()
+        }
+    }
+
+    fn write_v2(path: &Path, key: &str, urls: &[&str]) {
+        let urls = urls.iter().map(|url| format!("\"{url}\"")).collect::<Vec<_>>().join(", ");
+        std::fs::write(path, format!("[v2]\n{key} = [{urls}]\n")).unwrap();
+    }
+
+    fn strings(urls: &[Url]) -> Vec<String> { urls.iter().map(|url| url.to_string()).collect() }
+
+    const RELAY: &str = "https://relay.example";
+
+    #[test]
+    fn config_file_directories_replace_defaults() {
+        let files = ConfigFiles::new();
+        write_v2(&files.global(), "pj_directories", &["https://global.example"]);
+        let v2 = files.v2(&["--ohttp-relays", RELAY]);
+        assert_eq!(strings(&v2.pj_directories), ["https://global.example/"]);
+    }
+
+    #[test]
+    fn local_config_file_directories_beat_global() {
+        let files = ConfigFiles::new();
+        write_v2(
+            &files.global(),
+            "pj_directories",
+            &["https://global-a.example", "https://global-b.example"],
+        );
+        write_v2(&files.local(), "pj_directories", &["https://local.example"]);
+        let v2 = files.v2(&["--ohttp-relays", RELAY]);
+        assert_eq!(strings(&v2.pj_directories), ["https://local.example/"]);
+    }
+
+    #[test]
+    fn command_line_directories_beat_config_files() {
+        let files = ConfigFiles::new();
+        write_v2(&files.global(), "pj_directories", &["https://global.example"]);
+        write_v2(
+            &files.local(),
+            "pj_directories",
+            &["https://local-a.example", "https://local-b.example"],
+        );
+        let v2 = files.v2(&["--ohttp-relays", RELAY, "--pj-directories", "https://cli.example"]);
+        assert_eq!(strings(&v2.pj_directories), ["https://cli.example/"]);
+    }
+
+    #[test]
+    fn receive_directories_beat_config_files() {
+        let files = ConfigFiles::new();
+        write_v2(
+            &files.local(),
+            "pj_directories",
+            &["https://local-a.example", "https://local-b.example"],
+        );
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--bip77",
+            "--ohttp-relays",
+            RELAY,
+            "receive",
+            "50000",
+            "--pj-directories",
+            "https://receive.example",
+        ]);
+        let config = Config::with_config_files(&cli, Some(files.global()), &files.local()).unwrap();
+        assert_eq!(strings(&config.v2().unwrap().pj_directories), ["https://receive.example/"]);
+    }
+
+    #[test]
+    fn local_config_file_relays_beat_global() {
+        let files = ConfigFiles::new();
+        write_v2(
+            &files.global(),
+            "ohttp_relays",
+            &["https://global-a.example", "https://global-b.example"],
+        );
+        write_v2(&files.local(), "ohttp_relays", &["https://local.example"]);
+        let v2 = files.v2(&[]);
+        assert_eq!(strings(&v2.ohttp_relays), ["https://local.example/"]);
+    }
+
+    #[test]
+    fn command_line_relays_beat_config_files() {
+        let files = ConfigFiles::new();
+        write_v2(&files.global(), "ohttp_relays", &["https://global.example"]);
+        write_v2(
+            &files.local(),
+            "ohttp_relays",
+            &["https://local-a.example", "https://local-b.example"],
+        );
+        let v2 = files.v2(&["--ohttp-relays", "https://cli.example"]);
+        assert_eq!(strings(&v2.ohttp_relays), ["https://cli.example/"]);
     }
 }
