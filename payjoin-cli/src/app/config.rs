@@ -338,12 +338,15 @@ fn add_v1_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
         .set_override_option("v1.pj_endpoint", pj_endpoint)
 }
 
-/// Payjoin directories used when neither the config file nor the command line
-/// sets `pj_directories`. They share no domain with the relays suggested in
-/// the README and example config, so one operator does not see both a
-/// client's IP address and its mailbox.
+/// The mailrooms listed at <https://payjoin.org/mailroom>, each run by a
+/// different operator that serves both an OHTTP relay and a payjoin
+/// directory from one URL. They are the default `pj_directories` and
+/// `ohttp_relays`. Every operator is used so that the client is not
+/// fingerprinted by a subset, and a session never pairs a relay with a
+/// directory of the same operator, which leaves two relays for each
+/// directory.
 #[cfg(feature = "v2")]
-const DEFAULT_PJ_DIRECTORIES: [&str; 3] = [
+pub(crate) const DEFAULT_MAILROOMS: [&str; 3] = [
     "https://pj.pow.plan-b.foundation",
     "https://payjoin.lab.vinteum.org",
     "https://pj.bobspacebkk.com",
@@ -354,7 +357,8 @@ const DEFAULT_PJ_DIRECTORIES: [&str; 3] = [
 fn add_v2_defaults(config: Builder, cli: &Cli) -> Result<Builder, ConfigError> {
     // Set default values
     let config = config
-        .set_default("v2.pj_directories", DEFAULT_PJ_DIRECTORIES.to_vec())?
+        .set_default("v2.pj_directories", DEFAULT_MAILROOMS.to_vec())?
+        .set_default("v2.ohttp_relays", DEFAULT_MAILROOMS.to_vec())?
         .set_default("v2.ohttp_keys", None::<String>)?;
 
     // Override config values with command line arguments if applicable
@@ -570,6 +574,26 @@ mod v2_tests {
     fn strings(urls: &[Url]) -> Vec<String> { urls.iter().map(|url| url.to_string()).collect() }
 
     const RELAY: &str = "https://relay.example";
+
+    #[test]
+    fn default_relays_are_the_default_directories() {
+        let v2 = ConfigFiles::new().v2(&[]);
+        let mailrooms = [
+            "https://pj.pow.plan-b.foundation/",
+            "https://payjoin.lab.vinteum.org/",
+            "https://pj.bobspacebkk.com/",
+        ];
+        assert_eq!(strings(&v2.ohttp_relays), mailrooms);
+        assert_eq!(strings(&v2.pj_directories), mailrooms);
+    }
+
+    #[test]
+    fn config_file_relays_replace_defaults() {
+        let files = ConfigFiles::new();
+        write_v2(&files.global(), "ohttp_relays", &["https://global.example"]);
+        let v2 = files.v2(&[]);
+        assert_eq!(strings(&v2.ohttp_relays), ["https://global.example/"]);
+    }
 
     #[test]
     fn config_file_directories_replace_defaults() {
