@@ -78,7 +78,7 @@ rpchost = "http://localhost:18443/wallet/sender"
 # For v2, our config also requires a payjoin directory server and OHTTP relay
 [v2]
 pj_directories = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
-ohttp_relays = ["https://pj.benalleng.com", "https://payjoin.achow101.com"]
+ohttp_relays = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
 ```
 
 #### `receiver/config.toml`
@@ -93,7 +93,7 @@ rpchost = "http://localhost:18443/wallet/receiver"
 # For v2, our config also requires a payjoin directory server and OHTTP relay
 [v2]
 pj_directories = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
-ohttp_relays = ["https://pj.benalleng.com", "https://payjoin.achow101.com"]
+ohttp_relays = ["https://pj.pow.plan-b.foundation", "https://payjoin.lab.vinteum.org", "https://pj.bobspacebkk.com"]
 ```
 
 Now, the receiver must generate an address to receive the payment. The format is:
