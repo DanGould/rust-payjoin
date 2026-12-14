@@ -369,6 +369,26 @@ mod e2e {
                 .expect("Failed to execute payjoin-cli");
             check_resume_not_completed(cli_receive_resumer).await?;
 
+            // A session awaiting settlement sends nothing, so it resumes even
+            // when no configured relay may carry requests to its directory.
+            let cli_receive_resumer = Command::new(payjoin_cli)
+                .arg("--root-certificate")
+                .arg(cert_path)
+                .arg("--rpchost")
+                .arg(&receiver_rpchost)
+                .arg("--cookie-file")
+                .arg(cookie_file)
+                .arg("--db-path")
+                .arg(&receiver_db_path)
+                .arg("--ohttp-relays")
+                .arg(directory)
+                .arg("resume")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("Failed to execute payjoin-cli");
+            check_awaiting_settlement(cli_receive_resumer).await?;
+
             let cli_send_resumer = Command::new(payjoin_cli)
                 .arg("--root-certificate")
                 .arg(cert_path)
@@ -537,6 +557,20 @@ mod e2e {
 
             terminate(cli_resumer).await.expect("Failed to kill payjoin-cli");
             assert!(res.is_some(), "Expected all resumed sessions completed");
+            Ok(())
+        }
+
+        async fn check_awaiting_settlement(mut cli_resumer: Child) -> Result<()> {
+            let mut stdout =
+                cli_resumer.stdout.take().expect("Failed to take stdout of child process");
+            let timeout = tokio::time::Duration::from_secs(10);
+            let res = tokio::time::timeout(
+                timeout,
+                wait_for_stdout_match(&mut stdout, |line| line.contains("Awaiting settlement")),
+            )
+            .await?;
+            terminate(cli_resumer).await.expect("Failed to kill payjoin-cli");
+            assert!(res.is_some(), "Expected the session to await settlement");
             Ok(())
         }
 
