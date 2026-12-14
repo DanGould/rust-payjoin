@@ -187,7 +187,7 @@ You are responsible for every contribution you make, however it was produced. Yo
 
 ### AI Communication
 
-Disclose any AI-generated communication, including issue descriptions, pull request descriptions, and comments. Using AI only to fix grammar or translate text you wrote yourself does not need to be disclosed.
+Disclose any AI-generated communication, including issue descriptions, pull request descriptions, and comments. Using AI only to fix grammar or translate text you wrote yourself does not need to be disclosed. When you paste text an AI wrote, put it in a quote block and say which tool wrote it, so readers can tell it from your own words.
 
 AI-generated communication must be thoughtful and relevant. Maintainers may moderate thoughtless AI-generated communication and may block offending users from contributing in the future.
 
