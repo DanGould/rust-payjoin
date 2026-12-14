@@ -44,7 +44,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use payjoin::relay::{is_independent, operator_domain};
+use payjoin::bitcoin::key::rand::thread_rng;
+use payjoin::relay::{is_independent, operator_domain, session_relays};
 use payjoin::Url;
 
 use super::relay_exchange::{Processed, RelayExchange, RelayOutcome, RelayRequest, RequestExpiry};
@@ -87,13 +88,11 @@ impl MailroomManager {
     /// Fails when no relay is configured, or when no configured relay is
     /// independent of `directory` (see [`is_independent`]).
     pub fn relays_for(&self, directory: &Url) -> Result<Vec<Url>> {
-        use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
         let configured = &self.config.v2()?.ohttp_relays;
         if configured.is_empty() {
             return Err(anyhow!("No OHTTP relays configured"));
         }
-        let mut relays: Vec<Url> =
-            configured.iter().filter(|r| is_independent(r, directory)).cloned().collect();
+        let relays = session_relays(directory, configured, &mut thread_rng());
         if relays.is_empty() {
             return Err(anyhow!(
                 "Every configured OHTTP relay is run under {}, the domain of directory {directory}. \
@@ -102,7 +101,6 @@ impl MailroomManager {
                 operator_domain(directory).unwrap_or_else(|| directory.host_str())
             ));
         }
-        relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
         Ok(relays)
     }
 
