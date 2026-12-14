@@ -216,8 +216,9 @@ to judge it, usually the person who agreed to the approach on its issue
 or who knows the code it touches.
 `git shortlog -sn --no-merges -- <paths>` lists who has worked on the
 files you changed. Name your chosen reviewer in the pull request
-description. If they can't take it, they will point you to someone who
-can.
+description. If you have write access, requesting their review on GitHub
+names them too. If they can't take it, they will point you to someone
+who can.
 
 Protocol wire behavior follows the BIP process
 ([BIP 78](https://github.com/bitcoin/bips/blob/master/bip-0078.mediawiki),
