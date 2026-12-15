@@ -846,6 +846,28 @@ impl Initialized {
         ))))
     }
 
+    /// Poll the directory for the sender's Original PSBT through an OHTTP relay.
+    ///
+    /// Sends the request through the first of `relays`, in this session's
+    /// order, that delivers the directory's answer, over `http`, with the
+    /// library's timeout and size limit, and returns the transition
+    /// `process_response` returns for that answer. Relays run by the directory's
+    /// operator are left out. To stop it from C# or Dart, pass a `cancel`.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn poll_via_relays(
+        &self,
+        relays: Vec<String>,
+        http: Arc<dyn crate::relay::RelayHttp>,
+        cancel: Option<Arc<crate::relay::RelayCancel>>,
+    ) -> Result<InitializedTransition, crate::relay::RelayError> {
+        let transition =
+            crate::relay::send_via_relays(relays, http, cancel, async |relays, http| {
+                self.0.poll_via_relays(relays, http).await
+            })
+            .await?;
+        Ok(InitializedTransition(Arc::new(RwLock::new(Some(transition)))))
+    }
+
     /// Build a V2 Payjoin URI from the receiver's context
     pub fn pj_uri(&self) -> crate::PjUri {
         <Self as Into<payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>>>::into(
@@ -1878,6 +1900,28 @@ impl PayjoinProposal {
             self.0.clone().process_response(body, ohttp_context.into()),
         ))))
     }
+
+    /// Post the Payjoin proposal to the directory through an OHTTP relay.
+    ///
+    /// Sends the request through the first of `relays`, in this session's
+    /// order, that delivers the directory's answer, over `http`, with the
+    /// library's timeout and size limit, and returns the transition
+    /// `process_response` returns for that answer. Relays run by the directory's
+    /// operator are left out. To stop it from C# or Dart, pass a `cancel`.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn post_via_relays(
+        &self,
+        relays: Vec<String>,
+        http: Arc<dyn crate::relay::RelayHttp>,
+        cancel: Option<Arc<crate::relay::RelayCancel>>,
+    ) -> Result<PayjoinProposalTransition, crate::relay::RelayError> {
+        let transition =
+            crate::relay::send_via_relays(relays, http, cancel, async |relays, http| {
+                self.0.post_via_relays(relays, http).await
+            })
+            .await?;
+        Ok(PayjoinProposalTransition(Arc::new(RwLock::new(Some(transition)))))
+    }
 }
 
 #[derive(Clone, uniffi::Object)]
@@ -1977,6 +2021,29 @@ impl HasReplyableError {
         HasReplyableErrorTransition(Arc::new(RwLock::new(Some(
             self.0.clone().process_error_response(body, ohttp_context.into()),
         ))))
+    }
+
+    /// Post the replyable error to the directory for the sender through an
+    /// OHTTP relay.
+    ///
+    /// Sends the request through the first of `relays`, in this session's
+    /// order, that delivers the directory's answer, over `http`, with the
+    /// library's timeout and size limit, and returns the transition
+    /// `process_error_response` returns for that answer. Relays run by the directory's
+    /// operator are left out. To stop it from C# or Dart, pass a `cancel`.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn post_error_via_relays(
+        &self,
+        relays: Vec<String>,
+        http: Arc<dyn crate::relay::RelayHttp>,
+        cancel: Option<Arc<crate::relay::RelayCancel>>,
+    ) -> Result<HasReplyableErrorTransition, crate::relay::RelayError> {
+        let transition =
+            crate::relay::send_via_relays(relays, http, cancel, async |relays, http| {
+                self.0.post_error_via_relays(relays, http).await
+            })
+            .await?;
+        Ok(HasReplyableErrorTransition(Arc::new(RwLock::new(Some(transition)))))
     }
 }
 

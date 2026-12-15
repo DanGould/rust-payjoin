@@ -548,6 +548,28 @@ impl WithReplyKey {
             self.0.clone().process_response(response, post_ctx.into()),
         ))))
     }
+
+    /// Post the Original PSBT to the receiver's mailbox through an OHTTP relay.
+    ///
+    /// Sends the request through the first of `relays`, in this session's
+    /// order, that delivers the directory's answer, over `http`, with the
+    /// library's timeout and size limit, and returns the transition
+    /// `process_response` returns for that answer. Relays run by the directory's
+    /// operator are left out. To stop it from C# or Dart, pass a `cancel`.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn post_via_relays(
+        &self,
+        relays: Vec<String>,
+        http: Arc<dyn crate::relay::RelayHttp>,
+        cancel: Option<Arc<crate::relay::RelayCancel>>,
+    ) -> Result<WithReplyKeyTransition, crate::relay::RelayError> {
+        let transition =
+            crate::relay::send_via_relays(relays, http, cancel, async |relays, http| {
+                self.0.post_via_relays(relays, http).await
+            })
+            .await?;
+        Ok(WithReplyKeyTransition(Arc::new(RwLock::new(Some(transition)))))
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -667,6 +689,29 @@ impl PollingForProposal {
         PollingForProposalTransition(Arc::new(RwLock::new(Some(
             self.0.clone().process_response(response, ohttp_ctx.into()),
         ))))
+    }
+
+    /// Poll the receiver's reply mailbox for the Payjoin proposal through an
+    /// OHTTP relay.
+    ///
+    /// Sends the request through the first of `relays`, in this session's
+    /// order, that delivers the directory's answer, over `http`, with the
+    /// library's timeout and size limit, and returns the transition
+    /// `process_response` returns for that answer. Relays run by the directory's
+    /// operator are left out. To stop it from C# or Dart, pass a `cancel`.
+    #[uniffi::method(default(cancel = None))]
+    pub async fn poll_via_relays(
+        &self,
+        relays: Vec<String>,
+        http: Arc<dyn crate::relay::RelayHttp>,
+        cancel: Option<Arc<crate::relay::RelayCancel>>,
+    ) -> Result<PollingForProposalTransition, crate::relay::RelayError> {
+        let transition =
+            crate::relay::send_via_relays(relays, http, cancel, async |relays, http| {
+                self.0.poll_via_relays(relays, http).await
+            })
+            .await?;
+        Ok(PollingForProposalTransition(Arc::new(RwLock::new(Some(transition)))))
     }
 }
 

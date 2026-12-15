@@ -4,6 +4,7 @@ pub mod error;
 pub mod ohttp;
 pub mod output_substitution;
 pub mod receive;
+pub mod relay;
 pub mod request;
 pub mod send;
 #[cfg(feature = "_test-utils")]
@@ -16,6 +17,7 @@ pub use payjoin::persist::InMemoryPersister;
 pub use crate::ohttp::*;
 pub use crate::output_substitution::*;
 pub use crate::receive::*;
+pub use crate::relay::*;
 pub use crate::request::Request;
 pub use crate::send::*;
 #[cfg(feature = "_test-utils")]
