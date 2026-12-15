@@ -19,14 +19,14 @@ use payjoin::send::v2::{
     PollingForProposal, SendSession, Sender, SenderBuilder, SessionOutcome as SenderSessionOutcome,
     WithReplyKey,
 };
-use payjoin::{ImplementationError, PjParam, Uri, Url};
+use payjoin::{ImplementationError, PjParam, Uri};
 use tokio::sync::watch;
 
 use super::config::Config;
 use super::wallet::BitcoindWallet;
 use super::App as AppTrait;
 use crate::app::handle_interrupt;
-use crate::app::v2::ohttp::{directory_of, MailroomManager};
+use crate::app::v2::ohttp::MailroomManager;
 use crate::app::v2::relay_exchange::RelayOutcome;
 use crate::cli::Role as CliRole;
 use crate::db::v2::{ReceiverPersister, RelayStats, SenderPersister, SessionId};
@@ -571,15 +571,14 @@ impl AppTrait for App {
     async fn receive_payjoin(&self, amount: Amount) -> Result<()> {
         let address = self.wallet().get_new_address()?;
         let persister = ReceiverPersister::new(self.db.clone())?;
-        let (directory, mut relays, ohttp_keys) = loop {
+        let (directory, ohttp_keys) = loop {
             let directory = self.mailroom_manager.choose_directory()?;
-            let mut relays = self.mailroom_manager.session_relays(&directory)?;
             match self
                 .mailroom_manager
-                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory, &mut relays)
+                .unwrap_ohttp_keys_or_else_fetch_from_directory(&directory)
                 .await
             {
-                Ok(keys) => break (directory, relays, keys.ohttp_keys),
+                Ok(keys) => break (directory, keys.ohttp_keys),
                 Err(e) => {
                     tracing::debug!("Directory {directory} failed: {e:#}");
                     self.mailroom_manager.add_failed_directory(directory);
@@ -610,7 +609,6 @@ impl AppTrait for App {
         tokio::select! {
             res = self.process_receiver_session(
                 ReceiveSession::Initialized(session.clone()),
-                &mut relays,
                 &persister,
             ) => {
                 res?;
@@ -652,19 +650,12 @@ impl AppTrait for App {
             let recv_persister = ReceiverPersister::from_id(self.db.clone(), session_id.clone());
             match replay_receiver_event_log(&recv_persister) {
                 Ok((receiver_state, history)) => {
-                    let pj_uri = history.pj_uri();
-                    let address = pj_uri.address().clone();
-                    let directory = directory_of(&pj_uri.extras().endpoint());
+                    let address = history.pj_uri().address().clone();
                     tasks.push((
                         (Role::Receiver, session_id),
                         tokio::spawn(async move {
                             self_clone
-                                .resume_receiver_session(
-                                    receiver_state,
-                                    &address,
-                                    &directory?,
-                                    &recv_persister,
-                                )
+                                .resume_receiver_session(receiver_state, &address, &recv_persister)
                                 .await
                         }),
                     ));
@@ -980,26 +971,15 @@ impl App {
         mut session: SendSession,
         persister: &SenderPersister,
     ) -> Result<bool> {
-        // A session past its last request needs no relay, so resuming it does
-        // not depend on the relay configuration.
-        let endpoint = match &session {
-            SendSession::WithReplyKey(sender) => Some(sender.endpoint()),
-            SendSession::PollingForProposal(sender) => Some(sender.endpoint()),
-            _ => None,
-        };
-        let mut relays = match endpoint {
-            Some(endpoint) => self.mailroom_manager.session_relays(&directory_of(&endpoint)?)?,
-            None => Vec::new(),
-        };
         loop {
             session = match session {
                 SendSession::WithReplyKey(context) =>
-                    match self.post_original_proposal(context, &mut relays, persister).await? {
+                    match self.post_original_proposal(context, persister).await? {
                         ControlFlow::Continue(session) => session,
                         ControlFlow::Break(()) => return Ok(false),
                     },
                 SendSession::PollingForProposal(context) =>
-                    match self.get_proposed_payjoin_psbt(context, &mut relays, persister).await? {
+                    match self.get_proposed_payjoin_psbt(context, persister).await? {
                         ControlFlow::Continue(session) => session,
                         ControlFlow::Break(()) => return Ok(false),
                     },
@@ -1035,10 +1015,9 @@ impl App {
     async fn post_original_proposal(
         &self,
         sender: Sender<WithReplyKey>,
-        relays: &mut [Url],
         persister: &SenderPersister,
     ) -> Result<ControlFlow<(), SendSession>> {
-        match self.mailroom_manager.post_via_relay(sender, relays, persister).await? {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
             RelayOutcome::Done(sender) => {
                 persister.print("Posted Original PSBT...");
                 Ok(ControlFlow::Continue(SendSession::PollingForProposal(sender)))
@@ -1058,10 +1037,9 @@ impl App {
     async fn get_proposed_payjoin_psbt(
         &self,
         sender: Sender<PollingForProposal>,
-        relays: &mut [Url],
         persister: &SenderPersister,
     ) -> Result<ControlFlow<(), SendSession>> {
-        match self.mailroom_manager.post_via_relay(sender, relays, persister).await? {
+        match self.mailroom_manager.post_via_relay(sender, persister).await? {
             RelayOutcome::Done(OptionalTransitionOutcome::Progress(psbt)) => {
                 persister.print("Proposal received. Processing...");
                 Ok(ControlFlow::Continue(SendSession::Closed(SenderSessionOutcome::Success(psbt))))
@@ -1097,13 +1075,12 @@ impl App {
     async fn process_receiver_session(
         &self,
         mut session: ReceiveSession,
-        relays: &mut [Url],
         persister: &ReceiverPersister,
     ) -> Result<bool> {
         loop {
             session = match session {
                 ReceiveSession::Initialized(proposal) =>
-                    match self.read_from_directory(proposal, relays, persister).await? {
+                    match self.read_from_directory(proposal, persister).await? {
                         ControlFlow::Continue(session) => session,
                         ControlFlow::Break(()) => return Ok(false),
                     },
@@ -1124,12 +1101,12 @@ impl App {
                 ReceiveSession::ProvisionalProposal(proposal) =>
                     self.finalize_proposal(proposal, persister)?,
                 ReceiveSession::PayjoinProposal(proposal) =>
-                    match self.send_payjoin_proposal(proposal, relays, persister).await? {
+                    match self.send_payjoin_proposal(proposal, persister).await? {
                         ControlFlow::Continue(session) => session,
                         ControlFlow::Break(()) => return Ok(false),
                     },
                 ReceiveSession::HasReplyableError(error) =>
-                    match self.handle_error(error, relays, persister).await? {
+                    match self.handle_error(error, persister).await? {
                         ControlFlow::Continue(session) => session,
                         ControlFlow::Break(()) => return Ok(false),
                     },
@@ -1155,11 +1132,10 @@ impl App {
     async fn read_from_directory(
         &self,
         session: Receiver<Initialized>,
-        relays: &mut [Url],
         persister: &ReceiverPersister,
     ) -> Result<ControlFlow<(), ReceiveSession>> {
         persister.print("Polling receive request...");
-        match self.mailroom_manager.post_via_relay(session, relays, persister).await? {
+        match self.mailroom_manager.post_via_relay(session, persister).await? {
             RelayOutcome::Done(OptionalTransitionOutcome::Progress(next_state)) => {
                 persister
                     .print("Got a request from the sender. Responding with a Payjoin proposal.");
@@ -1299,10 +1275,9 @@ impl App {
     async fn send_payjoin_proposal(
         &self,
         proposal: Receiver<PayjoinProposal>,
-        relays: &mut [Url],
         persister: &ReceiverPersister,
     ) -> Result<ControlFlow<(), ReceiveSession>> {
-        match self.mailroom_manager.post_via_relay(proposal, relays, persister).await? {
+        match self.mailroom_manager.post_via_relay(proposal, persister).await? {
             RelayOutcome::Done(session) => {
                 persister.print("Response successful.");
                 Ok(ControlFlow::Continue(ReceiveSession::Monitor(session)))
@@ -1327,23 +1302,13 @@ impl App {
         &self,
         session: ReceiveSession,
         address: &Address,
-        directory: &Url,
         persister: &ReceiverPersister,
     ) -> Result<bool> {
         match self.check_resolution(session, address, persister)? {
             ResolutionCheck::Closed => Ok(true),
             ResolutionCheck::Confirming => Ok(false),
-            ResolutionCheck::Unresolved(session) => {
-                // A session past its last request needs no relay, so resuming
-                // it does not depend on the relay configuration.
-                let mut relays = match session {
-                    ReceiveSession::Monitor(_)
-                    | ReceiveSession::PendingFallback(_)
-                    | ReceiveSession::Closed(_) => Vec::new(),
-                    _ => self.mailroom_manager.session_relays(directory)?,
-                };
-                self.process_receiver_session(session, &mut relays, persister).await
-            }
+            ResolutionCheck::Unresolved(session) =>
+                self.process_receiver_session(session, persister).await,
         }
     }
 
@@ -1409,10 +1374,9 @@ impl App {
     async fn handle_error(
         &self,
         session: Receiver<HasReplyableError>,
-        relays: &mut [Url],
         persister: &ReceiverPersister,
     ) -> Result<ControlFlow<(), ReceiveSession>> {
-        match self.mailroom_manager.post_via_relay(session, relays, persister).await? {
+        match self.mailroom_manager.post_via_relay(session, persister).await? {
             RelayOutcome::Done(Some(pending)) => {
                 persister.print(
                     "Session delivered error reply. Broadcast the fallback transaction manually:",

@@ -15,7 +15,7 @@ use payjoin::receive::v2::{
     UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
-use payjoin::OhttpResponse;
+use payjoin::{OhttpResponse, Url};
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -121,6 +121,9 @@ pub(crate) trait RelayExchange: Sized {
     type Error: fmt::Display;
     type BuildError: RequestExpiry + Into<anyhow::Error>;
 
+    /// The relays in `configured` to try for this session, in order.
+    fn relays(&self, configured: &[Url]) -> Vec<Url>;
+
     fn build(&self, relay: &str) -> Result<(RelayRequest, Self::Ctx), Self::BuildError>;
 
     fn process(
@@ -165,6 +168,8 @@ macro_rules! impl_relay_exchange {
             type Output = $output;
             type Error = PersistedError<$api_error, crate::db::error::Error, $error_state, $state>;
             type BuildError = $build_error;
+
+            fn relays(&self, configured: &[Url]) -> Vec<Url> { <$state>::relays(self, configured) }
 
             fn build(
                 &self,
