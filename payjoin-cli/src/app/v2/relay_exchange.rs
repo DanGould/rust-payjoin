@@ -17,9 +17,9 @@ use payjoin::receive::v2::{
 use payjoin::send::v2::{
     PollingForProposal, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
 };
-use payjoin::OhttpResponse;
+use payjoin::{OhttpResponse, Url};
 
-use crate::db::v2::{ReceiverPersister, SenderPersister};
+use crate::db::v2::{ReceiverPersister, SenderPersister, SessionId};
 
 /// A request-construction error that can report whether it was caused by
 /// session expiry. Implemented by the sender/receiver request-building error
@@ -126,15 +126,37 @@ where
     }
 }
 
+/// Which session a persister saves, so that each session keeps its own
+/// record of the relays that failed it.
+pub(crate) trait SessionScope {
+    /// `None` for an exchange before a session exists.
+    fn session(&self) -> Option<SessionId>;
+}
+
+impl SessionScope for () {
+    fn session(&self) -> Option<SessionId> { None }
+}
+
+impl SessionScope for ReceiverPersister {
+    fn session(&self) -> Option<SessionId> { Some(self.session_id()) }
+}
+
+impl SessionScope for SenderPersister {
+    fn session(&self) -> Option<SessionId> { Some(self.session_id()) }
+}
+
 /// A session state that sends one request through an OHTTP relay and
 /// processes the directory's response.
 pub(crate) trait RelayExchange: Sized {
-    type Persister;
+    type Persister: SessionScope;
     /// What `build` hands to `process` to decrypt the response.
     type Ctx;
     type Output;
     type Error: fmt::Display;
     type BuildError: RequestExpiry + Into<anyhow::Error>;
+
+    /// The relays in `configured` to try for this session, in order.
+    fn relays(&self, configured: &[Url]) -> Vec<Url>;
 
     fn build(&self, relay: &str) -> Result<(RelayRequest, Self::Ctx), Self::BuildError>;
 
@@ -181,6 +203,8 @@ macro_rules! impl_relay_exchange {
             type Error = PersistedError<$api_error, crate::db::error::Error, $error_state, $state>;
             type BuildError = $build_error;
 
+            fn relays(&self, configured: &[Url]) -> Vec<Url> { <$state>::relays(self, configured) }
+
             fn build(
                 &self,
                 relay: &str,
@@ -216,6 +240,8 @@ impl RelayExchange for PqReceiverBuilder {
     type Error = payjoin::receive::ProtocolError;
     type BuildError = payjoin::receive::v2::CreateRequestError;
 
+    fn relays(&self, configured: &[Url]) -> Vec<Url> { PqReceiverBuilder::relays(self, configured) }
+
     fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
         self.create_key_request(relay).map(|(req, ctx)| (req.into(), ctx))
     }
@@ -240,6 +266,8 @@ impl RelayExchange for PqKeyFetch {
     type Output = ReceiverKeys;
     type Error = payjoin::send::v2::DecapsulationError;
     type BuildError = payjoin::send::v2::CreateRequestError;
+
+    fn relays(&self, configured: &[Url]) -> Vec<Url> { PqKeyFetch::relays(self, configured) }
 
     fn build(&self, relay: &str) -> Result<(RelayRequest, OhttpResponse), Self::BuildError> {
         self.create_request(relay).map(|(req, ctx)| (req.into(), ctx))

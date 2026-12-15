@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SessionId(pub(crate) uuid::Uuid);
 
 impl std::fmt::Display for SessionId {

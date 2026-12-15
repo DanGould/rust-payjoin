@@ -1,10 +1,17 @@
 //! OHTTP relay and payjoin directory selection / key bootstrapping for the payjoin-cli.
 //!
-//! [`MailroomManager`] hands out the configured relays in a fresh random order
-//! for every request, so a caller tries each relay at most once per request and
-//! moves on to the next one when a relay fails. A relay that fails one request
-//! is still tried on later requests. Every attempt is recorded in the database
-//! so `payjoin-cli relay-stats` can show how often each relay has failed.
+//! Each request of a session tries the configured relays in the order the
+//! session gives them (`Receiver::relays`, `Sender::relays`), the same order
+//! for every request and after a resume, and moves on to the next relay when
+//! one fails. Keeping one order limits the relays that see the client's IP
+//! address and could link it to the session's mailbox by colluding with the
+//! directory. A relay that failed a session is tried after the next relay
+//! that has not, for the next ten minutes or until it succeeds, so one that stalls
+//! costs the timeout once rather than on every poll. It still comes before
+//! the relays the session has not used: if the relay in use fails too, the
+//! session goes back to one that has already seen its IP address before it
+//! shows that address to another. Every attempt is recorded in the database so
+//! `payjoin-cli relay-stats` can show how often each relay has failed.
 //!
 //! `post_via_relay` sends one [`RelayExchange`] and has the session process
 //! the response inside the relay loop. A relay that fails the request, returns
@@ -17,10 +24,17 @@
 //! same directory. It and a request that every relay failed are handed back
 //! so the user can resume the session later.
 //!
-//! A relay that does not answer a POST within [`RELAY_TIMEOUT`] fails too,
+//! A relay that does not answer a POST within
+//! [`payjoin::relay::RELAY_TIMEOUT`] fails too,
 //! so one that stalls cannot hold up the request, as does one that sends a
 //! body longer than an OHTTP response can be. The library's OHTTP key fetch
 //! sets its own 10 second timeout.
+//!
+//! The relay sees the client's IP address and the directory sees its mailbox,
+//! so an operator running both could link the two. A request only goes
+//! through a relay that [`payjoin::relay::is_independent`] says is run
+//! independently of the session's directory, and a receiver only picks a
+//! directory that has such a relay.
 //!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
@@ -33,30 +47,40 @@
 //! chosen for a session it must not change. The directory is embedded in the
 //! BIP21 URI at session creation and recovered from the session event log on
 //! resume.
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use payjoin::relay::is_independent;
 use payjoin::Url;
 
-use super::relay_exchange::{Processed, RelayExchange, RelayOutcome, RelayRequest, RequestExpiry};
+use super::relay_exchange::{
+    Processed, RelayExchange, RelayOutcome, RelayRequest, RequestExpiry, SessionScope,
+};
 use super::Config;
 use crate::app::http_agent;
+use crate::db::v2::SessionId;
 use crate::db::Database;
 
-/// How long one request through a relay may take, from connecting until
-/// the whole response has arrived, before the relay counts as failed.
-///
-/// BIP 77 says a directory should hold a poll on an empty mailbox open for
-/// 30 seconds, so this leaves room for that and for the relay's own latency.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a relay that failed is tried after one that has not. Long enough that
+/// a relay that stalls costs the timeout once rather than on every poll,
+/// short enough that a relay that recovers is soon used again.
+const DEMOTION: Duration = Duration::from_secs(10 * 60);
+
+/// Keyed by session and relay URL.
+type RelayFailures = HashMap<(Option<SessionId>, String), Instant>;
 
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
     db: Arc<Database>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
+    /// When each relay last failed a session, until it next succeeds for
+    /// that session. Exchanges before a session exists share the `None`
+    /// entry.
+    relay_failures: Arc<Mutex<RelayFailures>>,
     relay_timeout: Duration,
 }
 
@@ -66,7 +90,8 @@ impl MailroomManager {
             config,
             db,
             failed_directories: Arc::new(Mutex::new(Vec::new())),
-            relay_timeout: RELAY_TIMEOUT,
+            relay_failures: Arc::new(Mutex::new(HashMap::new())),
+            relay_timeout: payjoin::relay::RELAY_TIMEOUT,
         }
     }
 
@@ -74,19 +99,36 @@ impl MailroomManager {
         self.failed_directories.lock().expect("Lock should not be poisoned").push(directory);
     }
 
-    /// The configured relays in a new random order.
-    pub fn shuffled_relays(&self) -> Result<Vec<Url>> {
+    /// The configured relays that may carry requests to `directory`, in a new
+    /// random order with each relay that failed within [`DEMOTION`] moved
+    /// behind the next one that did not.
+    ///
+    /// Fails when no relay is configured, or when no configured relay is
+    /// independent of `directory` (see [`is_independent`]).
+    pub fn relays_for(&self, directory: &Url) -> Result<Vec<Url>> {
         use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
-        let mut relays = self.config.v2()?.ohttp_relays.clone();
-        if relays.is_empty() {
+        let configured = &self.config.v2()?.ohttp_relays;
+        if configured.is_empty() {
             return Err(anyhow!("No OHTTP relays configured"));
         }
+        let mut relays: Vec<Url> =
+            configured.iter().filter(|r| is_independent(r, directory)).cloned().collect();
+        if relays.is_empty() {
+            return Err(anyhow!(
+                "Every configured OHTTP relay is run by the operator of directory {directory}. \
+                 A relay and a directory of one operator could link your IP address to your \
+                 mailbox, so add an ohttp_relays entry run by another operator."
+            ));
+        }
         relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
+        self.demote_failed(&None, &mut relays);
         Ok(relays)
     }
 
-    /// Send `state`'s request through the relays in random order until a
-    /// response passes OHTTP decapsulation or every relay fails.
+    /// Send `state`'s request through the configured relays, in the
+    /// session's order with each relay that failed within [`DEMOTION`] moved
+    /// behind the next one that did not, until a response passes OHTTP
+    /// decapsulation or every relay fails.
     ///
     /// A relay fails when the HTTP request fails, the body cannot be read, or
     /// the response fails OHTTP decapsulation, and the next relay is tried.
@@ -96,13 +138,53 @@ impl MailroomManager {
     /// transiently. A transient rejection and a request that every relay
     /// failed both return [`RelayOutcome::Transient`] with the reason, to be
     /// retried later. Returns an error only if building the request fails for
-    /// a reason other than expiry, or if there are no relays.
+    /// a reason other than expiry, or if no relay may carry requests to the
+    /// session's directory (see [`is_independent`]).
     pub(crate) async fn post_via_relay<S: RelayExchange>(
         &self,
         state: S,
         persister: &S::Persister,
     ) -> Result<RelayOutcome<S>> {
-        self.post_via_relays(self.shuffled_relays()?, state, persister).await
+        let configured = &self.config.v2()?.ohttp_relays;
+        let mut relays = state.relays(configured);
+        if relays.is_empty() && !configured.is_empty() {
+            return Err(anyhow!(
+                "Every configured OHTTP relay is run by the operator of this session's \
+                 directory. A relay and a directory of one operator could link your IP address \
+                 to your mailbox, so add an ohttp_relays entry run by another operator."
+            ));
+        }
+        self.demote_failed(&persister.session(), &mut relays);
+        self.post_via_relays(relays, state, persister).await
+    }
+
+    /// Move each relay that failed `session` within [`DEMOTION`] behind the
+    /// next relay in `relays` that did not, keeping their order.
+    ///
+    /// Only the session's own failures count. A relay that failed another
+    /// session, perhaps towards another directory, may work for this one,
+    /// and passing over it would show this session's IP address to one
+    /// relay more than it needs.
+    ///
+    /// Not to the back: the relays ahead of the first working one are those
+    /// a session has already tried, so they have seen the client's IP
+    /// address. If the working one fails in turn, they are tried again
+    /// before any relay the session has not used.
+    fn demote_failed(&self, session: &Option<SessionId>, relays: &mut Vec<Url>) {
+        let failures = self.relay_failures.lock().expect("Lock should not be poisoned");
+        let mut failed = Vec::new();
+        let mut ordered = Vec::with_capacity(relays.len());
+        for relay in relays.drain(..) {
+            let key = (session.clone(), relay.to_string());
+            if failures.get(&key).is_some_and(|at| at.elapsed() < DEMOTION) {
+                failed.push(relay);
+            } else {
+                ordered.push(relay);
+                ordered.append(&mut failed);
+            }
+        }
+        ordered.append(&mut failed);
+        *relays = ordered;
     }
 
     /// [`Self::post_via_relay`], trying `relays` in the given order.
@@ -113,6 +195,7 @@ impl MailroomManager {
         persister: &S::Persister,
     ) -> Result<RelayOutcome<S>> {
         let http = http_agent(&self.config)?;
+        let session = persister.session();
         let relay_count = relays.len();
         let mut last_error = None;
         for relay in relays {
@@ -125,19 +208,19 @@ impl MailroomManager {
                 Ok(body) => body,
                 Err(e) => {
                     tracing::debug!("Request to relay {relay} failed: {e:?}");
-                    self.record_relay_failure(&relay, format_args!("{e:#}"));
+                    self.record_relay_failure(&session, &relay, format_args!("{e:#}"));
                     last_error = Some(e);
                     continue;
                 }
             };
             match state.process(&body, ctx, persister) {
                 Processed::Done(output) => {
-                    self.record_relay_success(&relay);
+                    self.record_relay_success(&session, &relay);
                     return Ok(RelayOutcome::Done(output));
                 }
                 Processed::DecapsulationFailure(current, message) => {
                     tracing::debug!("Response via relay {relay} rejected: {message}");
-                    self.record_relay_failure(&relay, &message);
+                    self.record_relay_failure(&session, &relay, &message);
                     state = current;
                     last_error = Some(anyhow!(message));
                 }
@@ -146,7 +229,7 @@ impl MailroomManager {
                 // later.
                 Processed::Transient(current, message) => {
                     tracing::debug!("Directory response via relay {relay} rejected: {message}");
-                    self.record_relay_success(&relay);
+                    self.record_relay_success(&session, &relay);
                     return Ok(RelayOutcome::Transient(current, message));
                 }
                 // Only a response that passed OHTTP decapsulation, which a
@@ -154,7 +237,7 @@ impl MailroomManager {
                 // delivered what the directory sent.
                 Processed::Fatal(e) => {
                     tracing::debug!("Response via relay {relay} rejected fatally: {e}");
-                    self.record_relay_success(&relay);
+                    self.record_relay_success(&session, &relay);
                     return Ok(RelayOutcome::Failed(e));
                 }
                 // A local database error says nothing about the relay.
@@ -168,32 +251,63 @@ impl MailroomManager {
         Ok(RelayOutcome::Transient(state, format!("{reason:#}")))
     }
 
-    /// Record a request that `relay` forwarded. A database error is logged
-    /// and otherwise ignored so that it cannot fail the request.
-    pub fn record_relay_success(&self, relay: &Url) {
+    /// Record a request of `session` that `relay` forwarded. A database
+    /// error is logged and otherwise ignored so that it cannot fail the
+    /// request.
+    fn record_relay_success(&self, session: &Option<SessionId>, relay: &Url) {
+        self.relay_failures
+            .lock()
+            .expect("Lock should not be poisoned")
+            .remove(&(session.clone(), relay.to_string()));
         if let Err(e) = self.db.record_relay_success(relay.as_str()) {
             tracing::warn!("Failed to record success for relay {relay}: {e}");
         }
     }
 
-    /// Record a request that failed at `relay`. A database error is logged
-    /// and otherwise ignored so that it cannot fail the request.
-    pub fn record_relay_failure(&self, relay: &Url, error: impl fmt::Display) {
+    /// Record a request of `session` that failed at `relay`. A database
+    /// error is logged and otherwise ignored so that it cannot fail the
+    /// request.
+    fn record_relay_failure(
+        &self,
+        session: &Option<SessionId>,
+        relay: &Url,
+        error: impl fmt::Display,
+    ) {
+        self.relay_failures
+            .lock()
+            .expect("Lock should not be poisoned")
+            .insert((session.clone(), relay.to_string()), Instant::now());
         if let Err(e) = self.db.record_relay_failure(relay.as_str(), &error.to_string()) {
             tracing::warn!("Failed to record failure for relay {relay}: {e}");
         }
     }
 
+    /// Pick a directory at random among those that have not failed and have a
+    /// configured relay independent of it (see [`is_independent`]).
     pub fn choose_directory(&self) -> Result<Url> {
         use payjoin::bitcoin::secp256k1::rand::prelude::SliceRandom;
-        let directories = &self.config.v2()?.pj_directories;
+        let v2 = self.config.v2()?;
+        if v2.ohttp_relays.is_empty() {
+            return Err(anyhow!("No OHTTP relays configured"));
+        }
         let failed_directories =
             self.failed_directories.lock().expect("Lock should not be poisoned");
-        let remaining_directories: Vec<_> =
-            directories.iter().filter(|d| !failed_directories.contains(d)).cloned().collect();
-
-        if remaining_directories.is_empty() {
+        let working_directories: Vec<_> =
+            v2.pj_directories.iter().filter(|d| !failed_directories.contains(d)).collect();
+        if working_directories.is_empty() {
             return Err(anyhow!("No valid directories available"));
+        }
+        let remaining_directories: Vec<Url> = working_directories
+            .iter()
+            .filter(|d| v2.ohttp_relays.iter().any(|r| is_independent(r, d)))
+            .map(|d| (*d).clone())
+            .collect();
+        if remaining_directories.is_empty() {
+            return Err(anyhow!(
+                "Every configured OHTTP relay is run by the operator of each remaining \
+                 directory. A relay and a directory of one operator could link your IP address \
+                 to your mailbox, so add an ohttp_relays entry run by another operator."
+            ));
         }
 
         remaining_directories
@@ -213,7 +327,7 @@ impl MailroomManager {
     }
 
     async fn fetch_ohttp_keys_from_directory(&self, directory: &Url) -> Result<ValidatedOhttpKeys> {
-        self.fetch_ohttp_keys_via(self.shuffled_relays()?, directory).await
+        self.fetch_ohttp_keys_via(self.relays_for(directory)?, directory).await
     }
 
     /// Fetch OHTTP keys from `directory`, trying `relays` in the given order.
@@ -251,7 +365,7 @@ impl MailroomManager {
 
             match ohttp_keys {
                 Ok(keys) => {
-                    self.record_relay_success(&relay);
+                    self.record_relay_success(&None, &relay);
                     return Ok(ValidatedOhttpKeys { ohttp_keys: keys });
                 }
                 // The relay only tunnels TLS to an https directory, so it
@@ -259,7 +373,7 @@ impl MailroomManager {
                 // would reach the same directory.
                 Err(e) if directory.scheme() == "https" && e.is_directory_response_error() => {
                     tracing::debug!("Directory {directory} rejected OHTTP keys request: {e:?}");
-                    self.record_relay_success(&relay);
+                    self.record_relay_success(&None, &relay);
                     return Err(anyhow!("Failed to fetch OHTTP keys from {directory}: {e}"));
                 }
                 // Any other failure counts against the relay and moves on to
@@ -267,7 +381,7 @@ impl MailroomManager {
                 // which the relay could have changed.
                 Err(e) => {
                     tracing::debug!("Failed to fetch OHTTP keys via relay {relay}: {e:?}");
-                    self.record_relay_failure(&relay, &e);
+                    self.record_relay_failure(&None, &relay, &e);
                     last_error = Some(e);
                 }
             }
@@ -746,6 +860,12 @@ mod tests {
         type Error = String;
         type BuildError = MockBuildError;
 
+        /// The configured relays backwards, so a test can tell the session's
+        /// order from the configured one.
+        fn relays(&self, configured: &[Url]) -> Vec<Url> {
+            configured.iter().rev().cloned().collect()
+        }
+
         fn build(&self, relay: &str) -> Result<(RelayRequest, ()), MockBuildError> {
             if self.expired {
                 return Err(MockBuildError);
@@ -971,6 +1091,15 @@ mod tests {
         db: &Arc<Database>,
     ) -> (payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>, ReceiverPersister)
     {
+        receiver_session_on(db, DIRECTORY)
+    }
+
+    /// A receiver session polling `directory` with the test OHTTP keys.
+    fn receiver_session_on(
+        db: &Arc<Database>,
+        directory: &str,
+    ) -> (payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>, ReceiverPersister)
+    {
         let keys = payjoin::OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
             .expect("test keys should decode");
         let address = payjoin::bitcoin::Address::p2wsh(
@@ -978,7 +1107,7 @@ mod tests {
             payjoin::bitcoin::Network::Regtest,
         );
         let persister = ReceiverPersister::new(db.clone()).expect("persister should open");
-        let receiver = payjoin::receive::v2::ReceiverBuilder::new(address, DIRECTORY, keys)
+        let receiver = payjoin::receive::v2::ReceiverBuilder::new(address, directory, keys)
             .expect("builder should accept the directory")
             .build()
             .save(&persister)
@@ -1073,5 +1202,186 @@ mod tests {
         assert!(matches!(outcome, RelayOutcome::Expired));
         assert_eq!(good.requests(), 0);
         assert_eq!(counts(&db, &good), None);
+    }
+
+    /// Mailrooms run by three operators, each serving as relay and directory
+    /// from one URL.
+    const MAILROOMS: [&str; 3] =
+        ["https://pj.one.example", "https://payjoin.lab.two.example", "https://three.example"];
+
+    /// A manager configured with `relays` and `directories` by URL.
+    fn manager_for(relays: &[&str], directories: &[&str], db_dir: &Path) -> MailroomManager {
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--ohttp-relays",
+            &relays.join(","),
+            "--pj-directories",
+            &directories.join(","),
+            "history",
+        ]);
+        let config = Config::new(&cli).expect("config should be valid");
+        let db = Database::create(db_dir.join("payjoin.sqlite")).expect("database should open");
+        MailroomManager::new(config, Arc::new(db))
+    }
+
+    fn url(s: &str) -> Url { Url::parse(s).expect("URL should be valid") }
+
+    /// With every operator running both roles, a session never gets a relay
+    /// of its directory's operator, however the picks fall, and every other
+    /// operator's relay stays in use.
+    #[test]
+    fn relay_of_the_directory_operator_is_never_used() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&MAILROOMS, &MAILROOMS, tmp.path());
+        for _ in 0..200 {
+            let directory = manager.choose_directory().expect("a directory should be chosen");
+            let relays = manager.relays_for(&directory).expect("other operators' relays remain");
+            assert_eq!(relays.len(), MAILROOMS.len() - 1, "{directory}: {relays:?}");
+            for relay in &relays {
+                assert!(is_independent(relay, &directory), "{relay} with {directory}");
+            }
+        }
+    }
+
+    /// After a relay fails, later requests try the relay that worked first,
+    /// so a relay that is down costs one attempt rather than one per request.
+    #[tokio::test]
+    async fn failed_relay_is_tried_after_one_that_works() {
+        let good = mock_relay("200 OK", b"response".to_vec()).await;
+        let down = mock_relay("503 Service Unavailable", vec![]).await;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        // MockSession reverses the configured order, so `down` comes first.
+        let (manager, _db) = manager(&[&good, &down], tmp.path());
+
+        for _ in 0..3 {
+            let outcome = manager
+                .post_via_relay(MockSession { expired: false }, &())
+                .await
+                .expect("one relay works");
+            assert!(matches!(outcome, RelayOutcome::Done(_)));
+        }
+        assert_eq!((down.requests(), good.requests()), (1, 3));
+    }
+
+    /// A relay that failed goes behind the next relay that has not, ahead of
+    /// the relays after that one. When the relay in use fails too, the
+    /// session so returns to one it has already used before trying a new one.
+    #[test]
+    fn failed_relay_stays_ahead_of_unused_relays() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let [a, b, c] = ["https://two.example", "https://three.example", "https://four.example"];
+        let manager = manager_for(&[a, b, c], &["https://one.example"], tmp.path());
+        let demoted = |session: &Option<SessionId>| {
+            let mut relays = vec![url(a), url(b), url(c)];
+            manager.demote_failed(session, &mut relays);
+            relays
+        };
+        let session = Some(SessionId(uuid::Uuid::now_v7()));
+        let other = Some(SessionId(uuid::Uuid::now_v7()));
+
+        assert_eq!(demoted(&session), [url(a), url(b), url(c)]);
+        manager.record_relay_failure(&session, &url(a), "down");
+        assert_eq!(demoted(&session), [url(b), url(a), url(c)]);
+        manager.record_relay_failure(&session, &url(b), "down");
+        assert_eq!(demoted(&session), [url(c), url(a), url(b)]);
+        // What failed one session is still tried first by another.
+        assert_eq!(demoted(&other), [url(a), url(b), url(c)]);
+        assert_eq!(demoted(&None), [url(a), url(b), url(c)]);
+        manager.record_relay_success(&session, &url(a));
+        manager.record_relay_success(&session, &url(b));
+        assert_eq!(demoted(&session), [url(a), url(b), url(c)]);
+    }
+
+    /// A relay that failed is not the first one tried when fetching keys.
+    #[test]
+    fn failed_relay_is_not_fetched_through_first() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let relays = ["https://two.example", "https://three.example", "https://four.example"];
+        let manager = manager_for(&relays, &["https://one.example"], tmp.path());
+        manager.record_relay_failure(&None, &url(relays[0]), "down");
+        for _ in 0..50 {
+            let ordered =
+                manager.relays_for(&url("https://one.example")).expect("every relay may be used");
+            assert_ne!(ordered.first(), Some(&url(relays[0])), "{ordered:?}");
+        }
+    }
+
+    /// A request goes through the first relay in the session's order, not
+    /// the configured one, so every request of the session uses that relay.
+    #[tokio::test]
+    async fn requests_follow_the_session_order() {
+        let a = mock_relay("200 OK", b"response".to_vec()).await;
+        let b = mock_relay("200 OK", b"response".to_vec()).await;
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, _db) = manager(&[&a, &b], tmp.path());
+
+        for _ in 0..3 {
+            let outcome = manager
+                .post_via_relay(MockSession { expired: false }, &())
+                .await
+                .expect("both relays work");
+            assert!(matches!(outcome, RelayOutcome::Done(_)));
+        }
+        assert_eq!((a.requests(), b.requests()), (0, 3));
+    }
+
+    /// A directory whose operator runs every relay has no relay to use, and
+    /// the error names the shared domain. Nothing is sent.
+    #[tokio::test]
+    async fn no_relay_for_a_directory_of_the_relays_operator() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(
+            &["https://pj.one.example", "https://ohttp.one.example"],
+            &["https://one.example"],
+            tmp.path(),
+        );
+        let directory = url("https://one.example");
+
+        let err = manager.relays_for(&directory).expect_err("every relay is the directory's");
+        assert!(
+            err.to_string().contains("operator of directory https://one.example"),
+            "unexpected error: {err}"
+        );
+        let db = Arc::new(
+            Database::create(tmp.path().join("session.sqlite")).expect("database should open"),
+        );
+        let (receiver, persister) = receiver_session_on(&db, directory.as_str());
+        let err = manager
+            .post_via_relay(receiver, &persister)
+            .await
+            .err()
+            .expect("there is no relay to post through");
+        assert!(
+            err.to_string().contains("operator of this session's directory"),
+            "unexpected error: {err}"
+        );
+        let err = manager
+            .fetch_ohttp_keys_from_directory(&directory)
+            .await
+            .err()
+            .expect("there is no relay to fetch keys through");
+        assert!(
+            err.to_string().contains("operator of directory https://one.example"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A receiver only picks a directory it has an independent relay for,
+    /// and fails, naming the domain, when there is none.
+    #[test]
+    fn receiver_skips_directories_of_the_relays_operator() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&[MAILROOMS[0]], &MAILROOMS[..2], tmp.path());
+        for _ in 0..100 {
+            assert_eq!(manager.choose_directory().unwrap(), url(MAILROOMS[1]));
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let manager = manager_for(&[MAILROOMS[0]], &[MAILROOMS[0]], tmp.path());
+        let err = manager.choose_directory().expect_err("the only directory shares the relay");
+        assert!(
+            err.to_string().contains("operator of each remaining directory"),
+            "unexpected error: {err}"
+        );
     }
 }
