@@ -1,12 +1,13 @@
-//! One request through an OHTTP relay and the processing of the
+//! One request through the OHTTP relays and the processing of the
 //! directory's response.
 //!
 //! [`RelayExchange`] is implemented for each session state that talks to
-//! the directory. `MailroomManager::post_via_relay` drives it through the
-//! relays in turn: it calls `build` for a relay, sends the request, and hands
-//! the response to `process`, which consumes the state and hands it back on
-//! a transient rejection so the request can be retried.
+//! the directory. `MailroomManager::post_via_relay` has the session send its
+//! request through its relays with the library's relay loop, saves the
+//! transition for the directory's answer, and hands the state back on a
+//! transient rejection so the request can be retried.
 use std::fmt;
+use std::future::Future;
 
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
@@ -14,8 +15,9 @@ use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, Receiver,
     UncheckedOriginalPayload,
 };
+use payjoin::relay::{RelayError, RelayHttp};
 use payjoin::send::v2::{PollingForProposal, Sender, WithReplyKey};
-use payjoin::OhttpResponse;
+use payjoin::Url;
 
 use crate::db::v2::{ReceiverPersister, SenderPersister};
 
@@ -35,45 +37,10 @@ impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
     fn expired(&self) -> bool { self.is_expired() }
 }
 
-/// An error from processing a directory response that can report whether
-/// the response failed OHTTP decapsulation. The relay may have produced such
-/// a response.
-pub(crate) trait ResponseDecapsulation {
-    fn decapsulation_failed(&self) -> bool;
-}
-
-impl ResponseDecapsulation for payjoin::send::v2::DecapsulationError {
-    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
-}
-
-impl ResponseDecapsulation for payjoin::send::ResponseError {
-    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
-}
-
-impl ResponseDecapsulation for payjoin::receive::ProtocolError {
-    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
-}
-
-/// An HTTP POST to send through an OHTTP relay.
-pub(crate) struct RelayRequest {
-    pub(crate) url: String,
-    pub(crate) content_type: &'static str,
-    pub(crate) body: Vec<u8>,
-}
-
-impl From<payjoin::Request> for RelayRequest {
-    fn from(req: payjoin::Request) -> Self {
-        RelayRequest { url: req.url, content_type: req.content_type, body: req.body }
-    }
-}
-
-/// The result of a session processing a directory response.
+/// The result of saving the transition for the directory's answer.
 pub(crate) enum Processed<S, T, E> {
     /// The session accepted the response.
     Done(T),
-    /// The response failed OHTTP decapsulation, so the relay may have produced
-    /// it. The session can be retried from `S` through another relay.
-    DecapsulationFailure(S, String),
     /// The session rejected the directory's response but can be retried from
     /// `S` later.
     Transient(S, String),
@@ -86,7 +53,7 @@ pub(crate) enum Processed<S, T, E> {
 impl<S, T, A, St, Es> From<Result<T, PersistedError<A, St, Es, S>>>
     for Processed<S, T, PersistedError<A, St, Es, S>>
 where
-    A: std::error::Error + ResponseDecapsulation,
+    A: std::error::Error,
     St: std::error::Error,
     Es: fmt::Debug,
     S: fmt::Debug,
@@ -96,14 +63,8 @@ where
             Ok(output) => Processed::Done(output),
             Err(e) if e.is_transient() => {
                 let message = e.to_string();
-                let decapsulation_failed =
-                    e.api_error_ref().is_some_and(ResponseDecapsulation::decapsulation_failed);
                 let state = e.transient_state().expect("transient error carries current state");
-                if decapsulation_failed {
-                    Processed::DecapsulationFailure(state, message)
-                } else {
-                    Processed::Transient(state, message)
-                }
+                Processed::Transient(state, message)
             }
             Err(e) if e.is_fatal() => Processed::Fatal(e),
             Err(e) => Processed::Storage(e),
@@ -111,22 +72,24 @@ where
     }
 }
 
-/// A session state that sends one request through an OHTTP relay and
+/// A session state that sends one request through OHTTP relays and
 /// processes the directory's response.
 pub(crate) trait RelayExchange: Sized {
     type Persister;
-    /// What `build` hands to `process` to decrypt the response.
-    type Ctx;
+    /// The transition the state returns for the directory's answer.
+    type Transition;
     type Output;
     type Error: fmt::Display;
-    type BuildError: RequestExpiry + Into<anyhow::Error>;
+    type BuildError: RequestExpiry + Into<anyhow::Error> + fmt::Display;
 
-    fn build(&self, relay: &str) -> Result<(RelayRequest, Self::Ctx), Self::BuildError>;
+    fn send(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> impl Future<Output = Result<Self::Transition, RelayError<Self::BuildError>>>;
 
-    fn process(
-        self,
-        body: &[u8],
-        ctx: Self::Ctx,
+    fn save(
+        transition: Self::Transition,
         persister: &Self::Persister,
     ) -> Processed<Self, Self::Output, Self::Error>;
 }
@@ -144,42 +107,41 @@ pub(crate) enum RelayOutcome<S: RelayExchange> {
     Failed(S::Error),
 }
 
-/// Implement [`RelayExchange`] for a session state whose `$build` method
-/// creates the request and whose `$process` method handles the response.
-/// `$api_error` and `$error_state` are the error and fatal state of the
-/// transition that `$process` returns.
+/// Implement [`RelayExchange`] for a session state whose `$send` method
+/// sends the request through the relays. `$transition` is the type `$send`
+/// returns, and `$api_error` and `$error_state` are the error and fatal
+/// state it yields when saved.
 macro_rules! impl_relay_exchange {
     (
         $state:ty,
         $persister:ty,
+        $transition:ty,
         $output:ty,
         $api_error:ty,
         $error_state:ty,
         $build_error:ty,
-        $build:ident,
-        $process:ident
+        $send:ident
     ) => {
         impl RelayExchange for $state {
             type Persister = $persister;
-            type Ctx = OhttpResponse;
+            type Transition = $transition;
             type Output = $output;
             type Error = PersistedError<$api_error, crate::db::error::Error, $error_state, $state>;
             type BuildError = $build_error;
 
-            fn build(
+            fn send(
                 &self,
-                relay: &str,
-            ) -> std::result::Result<(RelayRequest, OhttpResponse), Self::BuildError> {
-                self.$build(relay).map(|(req, ctx)| (req.into(), ctx))
+                relays: &[Url],
+                http: &impl RelayHttp,
+            ) -> impl Future<Output = Result<$transition, RelayError<$build_error>>> {
+                self.$send(relays, http)
             }
 
-            fn process(
-                self,
-                body: &[u8],
-                ctx: OhttpResponse,
+            fn save(
+                transition: $transition,
                 persister: &$persister,
             ) -> Processed<Self, Self::Output, Self::Error> {
-                self.$process(body, ctx).save(persister).into()
+                transition.save(persister).into()
             }
         }
     };
@@ -188,50 +150,77 @@ macro_rules! impl_relay_exchange {
 impl_relay_exchange!(
     Sender<WithReplyKey>,
     SenderPersister,
+    payjoin::persist::MaybeFatalTransition<
+        payjoin::send::v2::SessionEvent,
+        Sender<PollingForProposal>,
+        payjoin::send::v2::DecapsulationError,
+        (),
+        Sender<WithReplyKey>,
+    >,
     Sender<PollingForProposal>,
     payjoin::send::v2::DecapsulationError,
     (),
     payjoin::send::v2::CreateRequestError,
-    create_v2_post_request,
-    process_response
+    post_via_relays
 );
 impl_relay_exchange!(
     Sender<PollingForProposal>,
     SenderPersister,
+    payjoin::persist::MaybeSuccessTransitionWithNoResults<
+        payjoin::send::v2::SessionEvent,
+        Psbt,
+        Sender<PollingForProposal>,
+        payjoin::send::ResponseError,
+    >,
     OptionalTransitionOutcome<Psbt, Sender<PollingForProposal>>,
     payjoin::send::ResponseError,
     (),
     payjoin::send::v2::CreateRequestError,
-    create_poll_request,
-    process_response
+    poll_via_relays
 );
 impl_relay_exchange!(
     Receiver<Initialized>,
     ReceiverPersister,
+    payjoin::persist::MaybeFatalTransitionWithNoResults<
+        payjoin::receive::v2::SessionEvent,
+        Receiver<UncheckedOriginalPayload>,
+        Receiver<Initialized>,
+        payjoin::receive::ProtocolError,
+    >,
     OptionalTransitionOutcome<Receiver<UncheckedOriginalPayload>, Receiver<Initialized>>,
     payjoin::receive::ProtocolError,
     (),
     payjoin::receive::v2::CreateRequestError,
-    create_poll_request,
-    process_response
+    poll_via_relays
 );
 impl_relay_exchange!(
     Receiver<PayjoinProposal>,
     ReceiverPersister,
+    payjoin::persist::MaybeFatalTransition<
+        payjoin::receive::v2::SessionEvent,
+        Receiver<Monitor>,
+        payjoin::receive::ProtocolError,
+        Receiver<PendingFallback>,
+        Receiver<PayjoinProposal>,
+    >,
     Receiver<Monitor>,
     payjoin::receive::ProtocolError,
     Receiver<PendingFallback>,
     payjoin::receive::v2::CreateRequestError,
-    create_post_request,
-    process_response
+    post_via_relays
 );
 impl_relay_exchange!(
     Receiver<HasReplyableError>,
     ReceiverPersister,
+    payjoin::persist::MaybeTerminalSuccessTransition<
+        payjoin::receive::v2::SessionEvent,
+        Receiver<PendingFallback>,
+        payjoin::receive::ProtocolError,
+        Receiver<HasReplyableError>,
+    >,
     Option<Receiver<PendingFallback>>,
     payjoin::receive::ProtocolError,
     Receiver<PendingFallback>,
     payjoin::receive::v2::CreateRequestError,
-    create_error_request,
-    process_error_response
+    post_error_via_relays
 );

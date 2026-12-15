@@ -111,28 +111,33 @@ fn ensure_no_added_input_is_ours(
     Ok(())
 }
 
-#[cfg(feature = "_manual-tls")]
+#[cfg(feature = "v1")]
 fn http_agent(config: &Config) -> Result<reqwest::Client> {
-    Ok(http_agent_builder(config.root_certificate.as_ref())?.build()?)
+    Ok(http_agent_builder(config)?.build()?)
 }
 
-#[cfg(not(feature = "_manual-tls"))]
-fn http_agent(_config: &Config) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().http1_only().build()?)
+/// The client for requests through OHTTP relays. It does not follow
+/// redirects, so a relay cannot send a request on to another server.
+#[cfg(feature = "v2")]
+fn relay_agent(config: &Config) -> Result<reqwest::Client> {
+    Ok(http_agent_builder(config)?.redirect(reqwest::redirect::Policy::none()).build()?)
 }
 
 #[cfg(feature = "_manual-tls")]
-fn http_agent_builder(
-    root_cert_path: Option<&std::path::PathBuf>,
-) -> Result<reqwest::ClientBuilder> {
+fn http_agent_builder(config: &Config) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::ClientBuilder::new().use_rustls_tls().http1_only();
 
-    if let Some(root_cert_path) = root_cert_path {
+    if let Some(root_cert_path) = config.root_certificate.as_ref() {
         let cert_der = std::fs::read(root_cert_path)?;
         builder =
             builder.add_root_certificate(reqwest::tls::Certificate::from_der(cert_der.as_slice())?)
     }
     Ok(builder)
+}
+
+#[cfg(not(feature = "_manual-tls"))]
+fn http_agent_builder(_config: &Config) -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder().http1_only())
 }
 
 async fn handle_interrupt(tx: watch::Sender<()>) {

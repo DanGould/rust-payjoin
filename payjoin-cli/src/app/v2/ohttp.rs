@@ -1,26 +1,15 @@
 //! OHTTP relay and payjoin directory selection / key bootstrapping for the payjoin-cli.
 //!
-//! [`MailroomManager`] hands out the configured relays in a fresh random order
-//! for every request, so a caller tries each relay at most once per request and
-//! moves on to the next one when a relay fails. A relay that fails one request
-//! is still tried on later requests. Every attempt is recorded in the database
-//! so `payjoin-cli relay-stats` can show how often each relay has failed.
-//!
-//! `post_via_relay` sends one [`RelayExchange`] and has the session process
-//! the response inside the relay loop. A relay that fails the request, returns
-//! a 2xx with a truncated body, or returns a body that fails OHTTP
-//! decapsulation is recorded as failing, and the next relay is tried. A
-//! response that passes OHTTP decapsulation came from the directory, since a
-//! relay cannot forge one, so the relay counts as successful whether the
-//! session accepts the response or rejects it. A transient rejection of such
-//! a response is not retried through another relay, which would reach the
-//! same directory. It and a request that every relay failed are handed back
-//! so the user can resume the session later.
-//!
-//! A relay that does not answer a POST within [`RELAY_TIMEOUT`] fails too,
-//! so one that stalls cannot hold up the request, as does one that sends a
-//! body longer than an OHTTP response can be. The library's OHTTP key fetch
-//! sets its own 10 second timeout.
+//! `post_via_relay` has a [`RelayExchange`] send its request through the
+//! configured relays with the library's relay loop, which tries them in the
+//! session's order, moves on from a relay that fails, and stops at the
+//! directory's answer. Every attempt is recorded in the database so
+//! `payjoin-cli relay-stats` can show how often each relay has failed. A
+//! relay that failed is left out of requests for [`RELAY_DEMOTION`], so a
+//! relay that stalls costs one timeout and not one per poll, unless every
+//! relay has failed recently. A transient rejection from the directory and
+//! a request that every relay failed are handed back so the user can resume
+//! the session later.
 //!
 //! Directories that fail are excluded from future selections for the lifetime
 //! of the [`MailroomManager`].
@@ -33,31 +22,31 @@
 //! chosen for a session it must not change. The directory is embedded in the
 //! BIP21 URI at session creation and recovered from the session event log on
 //! resume.
+use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+use payjoin::relay::{RelayError, RelayFault, RelayHttp, RelayHttpError};
 use payjoin::Url;
 
-use super::relay_exchange::{Processed, RelayExchange, RelayOutcome, RelayRequest, RequestExpiry};
+use super::relay_exchange::{Processed, RelayExchange, RelayOutcome, RequestExpiry};
 use super::Config;
-use crate::app::http_agent;
+use crate::app::relay_agent;
 use crate::db::Database;
 
-/// How long one request through a relay may take, from connecting until
-/// the whole response has arrived, before the relay counts as failed.
-///
-/// BIP 77 says a directory should hold a poll on an empty mailbox open for
-/// 30 seconds, so this leaves room for that and for the relay's own latency.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a relay that failed a request is left out of later requests.
+const RELAY_DEMOTION: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
     db: Arc<Database>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
-    relay_timeout: Duration,
+    /// When each relay last failed a request.
+    failed_relays: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl MailroomManager {
@@ -66,7 +55,7 @@ impl MailroomManager {
             config,
             db,
             failed_directories: Arc::new(Mutex::new(Vec::new())),
-            relay_timeout: RELAY_TIMEOUT,
+            failed_relays: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -85,87 +74,56 @@ impl MailroomManager {
         Ok(relays)
     }
 
-    /// Send `state`'s request through the relays in random order until a
-    /// response passes OHTTP decapsulation or every relay fails.
+    /// The configured relays that have not failed within
+    /// [`RELAY_DEMOTION`].
+    fn healthy_relays(&self) -> Result<Vec<Url>> {
+        let relays = &self.config.v2()?.ohttp_relays;
+        if relays.is_empty() {
+            return Err(anyhow!("No OHTTP relays configured"));
+        }
+        let failed = self.failed_relays.lock().expect("Lock should not be poisoned");
+        Ok(relays
+            .iter()
+            .filter(|relay| {
+                failed.get(relay.as_str()).is_none_or(|at| at.elapsed() >= RELAY_DEMOTION)
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// Send `state`'s request through the relays until the directory
+    /// answers or every relay fails, and save the session's transition.
     ///
-    /// A relay fails when the HTTP request fails, the body cannot be read, or
-    /// the response fails OHTTP decapsulation, and the next relay is tried.
-    /// A response that passes OHTTP decapsulation counts as a success for the
-    /// relay and stops the loop, whether the session accepts it, rejects it
-    /// fatally, which the session has already persisted, or rejects it
-    /// transiently. A transient rejection and a request that every relay
-    /// failed both return [`RelayOutcome::Transient`] with the reason, to be
-    /// retried later. Returns an error only if building the request fails for
-    /// a reason other than expiry, or if there are no relays.
+    /// The relays that failed recently are left out, unless that leaves
+    /// none the session can use. A transient rejection and a request that
+    /// every relay failed both return [`RelayOutcome::Transient`] with the
+    /// reason, to be retried later. Returns an error only if building the
+    /// request fails for a reason other than expiry, or if no relay can
+    /// reach the session's directory.
     pub(crate) async fn post_via_relay<S: RelayExchange>(
         &self,
         state: S,
         persister: &S::Persister,
     ) -> Result<RelayOutcome<S>> {
-        self.post_via_relays(self.shuffled_relays()?, state, persister).await
-    }
-
-    /// [`Self::post_via_relay`], trying `relays` in the given order.
-    async fn post_via_relays<S: RelayExchange>(
-        &self,
-        relays: Vec<Url>,
-        mut state: S,
-        persister: &S::Persister,
-    ) -> Result<RelayOutcome<S>> {
-        let http = http_agent(&self.config)?;
-        let relay_count = relays.len();
-        let mut last_error = None;
-        for relay in relays {
-            let (req, ctx) = match state.build(relay.as_str()) {
-                Ok(r) => r,
-                Err(e) if e.expired() => return Ok(RelayOutcome::Expired),
-                Err(e) => return Err(e.into()),
-            };
-            let body = match post(&http, req, self.relay_timeout).await {
-                Ok(body) => body,
-                Err(e) => {
-                    tracing::debug!("Request to relay {relay} failed: {e:?}");
-                    self.record_relay_failure(&relay, format_args!("{e:#}"));
-                    last_error = Some(e);
-                    continue;
-                }
-            };
-            match state.process(&body, ctx, persister) {
-                Processed::Done(output) => {
-                    self.record_relay_success(&relay);
-                    return Ok(RelayOutcome::Done(output));
-                }
-                Processed::DecapsulationFailure(current, message) => {
-                    tracing::debug!("Response via relay {relay} rejected: {message}");
-                    self.record_relay_failure(&relay, &message);
-                    state = current;
-                    last_error = Some(anyhow!(message));
-                }
-                // The directory sent this response, so another relay would
-                // reach the same directory. Hand the state back to retry
-                // later.
-                Processed::Transient(current, message) => {
-                    tracing::debug!("Directory response via relay {relay} rejected: {message}");
-                    self.record_relay_success(&relay);
-                    return Ok(RelayOutcome::Transient(current, message));
-                }
-                // Only a response that passed OHTTP decapsulation, which a
-                // relay cannot forge, can be rejected fatally, so the relay
-                // delivered what the directory sent.
-                Processed::Fatal(e) => {
-                    tracing::debug!("Response via relay {relay} rejected fatally: {e}");
-                    self.record_relay_success(&relay);
-                    return Ok(RelayOutcome::Failed(e));
-                }
-                // A local database error says nothing about the relay.
-                Processed::Storage(e) => return Ok(RelayOutcome::Failed(e)),
-            }
+        let http = RecordingHttp { client: relay_agent(&self.config)?, manager: self };
+        let mut result = state.send(&self.healthy_relays()?, &http).await;
+        if matches!(result, Err(RelayError::NoRelay)) {
+            result = state.send(&self.config.v2()?.ohttp_relays, &http).await;
         }
-        let Some(last_error) = last_error else {
-            return Err(anyhow!("No OHTTP relays configured"));
-        };
-        let reason = last_error.context(format!("Request failed via all {relay_count} relays"));
-        Ok(RelayOutcome::Transient(state, format!("{reason:#}")))
+        match result {
+            Ok(transition) => Ok(match S::save(transition, persister) {
+                Processed::Done(output) => RelayOutcome::Done(output),
+                Processed::Transient(current, message) => {
+                    tracing::debug!("Directory response rejected: {message}");
+                    RelayOutcome::Transient(current, message)
+                }
+                Processed::Fatal(e) | Processed::Storage(e) => RelayOutcome::Failed(e),
+            }),
+            Err(RelayError::Request(e)) if e.expired() => Ok(RelayOutcome::Expired),
+            Err(RelayError::Request(e)) => Err(e.into()),
+            Err(e @ RelayError::NoRelay) => Err(anyhow!("{e}")),
+            Err(e @ RelayError::AllFailed(_)) => Ok(RelayOutcome::Transient(state, e.to_string())),
+        }
     }
 
     /// Record a request that `relay` forwarded. A database error is logged
@@ -279,39 +237,38 @@ impl MailroomManager {
     }
 }
 
-/// The size of every OHTTP response from a directory. A longer body cannot
-/// be one, so reading stops there.
-const MAX_RESPONSE_BYTES: usize = payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
-
-/// POST `req` and read the whole response body, giving up after `timeout`.
-async fn post(http: &reqwest::Client, req: RelayRequest, timeout: Duration) -> Result<Vec<u8>> {
-    let response = http
-        .post(req.url)
-        .header("Content-Type", req.content_type)
-        .body(req.body)
-        .timeout(timeout)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .context("HTTP request failed")?;
-    read_limited_body(response).await.context("Failed to read response body")
+/// The CLI's HTTP client, recording each relay's result in the database.
+struct RecordingHttp<'a> {
+    client: reqwest::Client,
+    manager: &'a MailroomManager,
 }
 
-/// Read `response`'s body, failing once it is longer than
-/// [`MAX_RESPONSE_BYTES`] instead of buffering whatever the relay sends.
-async fn read_limited_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
-    let too_long = || anyhow!("Body is longer than {MAX_RESPONSE_BYTES} bytes");
-    if response.content_length().is_some_and(|len| len > MAX_RESPONSE_BYTES as u64) {
-        return Err(too_long());
+impl RelayHttp for RecordingHttp<'_> {
+    fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, RelayHttpError>> + Send {
+        RelayHttp::post(&self.client, url, content_type, body, timeout, max_bytes)
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(too_long());
+
+    fn record(&self, relay: &Url, fault: Option<&RelayFault>) {
+        match fault {
+            None => self.manager.record_relay_success(relay),
+            Some(fault) => {
+                tracing::debug!("Request through relay {relay} failed: {fault}");
+                self.manager.record_relay_failure(relay, fault);
+                self.manager
+                    .failed_relays
+                    .lock()
+                    .expect("Lock should not be poisoned")
+                    .insert(relay.to_string(), Instant::now());
+            }
         }
-        body.extend_from_slice(&chunk);
     }
-    Ok(body)
 }
 
 pub(crate) struct ValidatedOhttpKeys {
@@ -366,12 +323,6 @@ mod tests {
         mock_relay_with(move |_| response.clone()).await
     }
 
-    /// Start an HTTP proxy that reads each request, writes `response` as is
-    /// and then holds the connection open without sending anything more.
-    async fn mid_response_stalling_relay(response: Vec<u8>) -> MockRelay {
-        serve(move |_| response.clone(), true).await
-    }
-
     /// Start an HTTP proxy that acts as the directory's OHTTP gateway. It
     /// decapsulates each request with the test keys and answers with an
     /// encapsulated response that has `status` and no content.
@@ -387,13 +338,6 @@ mod tests {
     /// to the request body, and closes the connection.
     async fn mock_relay_with(
         respond: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
-    ) -> MockRelay {
-        serve(respond, false).await
-    }
-
-    async fn serve(
-        respond: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
-        hold_open: bool,
     ) -> MockRelay {
         let respond = Arc::new(respond);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
@@ -425,9 +369,6 @@ mod tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let response = respond(&buf[head_len..request_len]);
                     let _ = stream.write_all(&response).await;
-                    if hold_open {
-                        std::future::pending::<()>().await;
-                    }
                 });
             }
         });
@@ -450,30 +391,6 @@ mod tests {
             .and_then(|(_, value)| value.trim().parse().ok())
             .unwrap_or(0)
     }
-
-    /// Start an HTTP proxy that accepts connections and never answers.
-    async fn stalling_relay() -> MockRelay {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind should succeed");
-        let addr = listener.local_addr().expect("listener should have an address");
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counter = requests.clone();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                held.push(stream);
-            }
-        });
-        let url = Url::parse(&format!("http://{addr}")).expect("relay URL should be valid");
-        MockRelay { url, requests }
-    }
-
-    /// Short enough to keep the tests fast, and long enough for a working
-    /// relay to answer while other tests run in parallel.
-    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-    /// Fails a test that would otherwise hang on a stalling relay.
-    const HANG_GUARD: Duration = Duration::from_secs(20);
 
     fn manager(relays: &[&MockRelay], db_dir: &Path) -> (MailroomManager, Arc<Database>) {
         manager_with_args(relays, db_dir, &[])
@@ -714,256 +631,17 @@ mod tests {
         assert_eq!((good_stats.successes, good_stats.failures), (1, 0));
     }
 
-    /// A session that accepts any response except `decapsulation`,
-    /// `transient`, `fatal` and `storage`.
-    #[derive(Debug)]
-    struct MockSession {
-        expired: bool,
-    }
-
-    #[derive(Debug)]
-    struct MockBuildError;
-
-    impl fmt::Display for MockBuildError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "session expired") }
-    }
-
-    impl std::error::Error for MockBuildError {}
-
-    impl RequestExpiry for MockBuildError {
-        fn expired(&self) -> bool { true }
-    }
-
-    impl RelayExchange for MockSession {
-        type Persister = ();
-        type Ctx = ();
-        type Output = Vec<u8>;
-        type Error = String;
-        type BuildError = MockBuildError;
-
-        fn build(&self, relay: &str) -> Result<(RelayRequest, ()), MockBuildError> {
-            if self.expired {
-                return Err(MockBuildError);
-            }
-            let req = RelayRequest {
-                url: relay.to_string(),
-                content_type: "message/ohttp-req",
-                body: b"request".to_vec(),
-            };
-            Ok((req, ()))
-        }
-
-        fn process(self, body: &[u8], _: (), _: &()) -> Processed<Self, Vec<u8>, String> {
-            match body {
-                b"decapsulation" =>
-                    Processed::DecapsulationFailure(self, "decapsulation failure".to_string()),
-                b"transient" => Processed::Transient(self, "transient rejection".to_string()),
-                b"fatal" => Processed::Fatal("fatal rejection".to_string()),
-                b"storage" => Processed::Storage("storage error".to_string()),
-                _ => Processed::Done(body.to_vec()),
-            }
-        }
-    }
-
     fn urls(relays: &[&MockRelay]) -> Vec<Url> { relays.iter().map(|r| r.url.clone()).collect() }
 
     fn counts(db: &Database, relay: &MockRelay) -> Option<(u64, u64)> {
         stats_for(db, relay).map(|s| (s.successes, s.failures))
     }
 
-    /// An error status, a truncated body and a response that fails OHTTP
-    /// decapsulation each move on to the next relay and count as failures.
-    #[tokio::test]
-    async fn post_falls_through_to_a_relay_that_works() {
-        let error_status = mock_relay("503 Service Unavailable", vec![]).await;
-        let truncated = mock_relay_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec(),
-        )
-        .await;
-        let undecapsulated = mock_relay("200 OK", b"decapsulation".to_vec()).await;
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&error_status, &truncated, &undecapsulated, &good];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-            .await
-            .expect("a relay should work");
-
-        assert!(matches!(outcome, RelayOutcome::Done(body) if body == b"response"));
-        for relay in &relays[..3] {
-            assert_eq!(relay.requests(), 1, "{}", relay.url);
-            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
-        }
-        assert_eq!(good.requests(), 1);
-        assert_eq!(counts(&db, &good), Some((1, 0)));
-        let error = |relay| stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
-        assert!(error(&error_status).contains("503"), "{}", error(&error_status));
-        assert!(error(&truncated).contains("response body"), "{}", error(&truncated));
-        let undecapsulated_error = error(&undecapsulated);
-        assert!(undecapsulated_error.contains("decapsulation failure"), "{undecapsulated_error}");
-    }
-
-    /// A transient rejection of the directory's response is retried later,
-    /// not through another relay, and the relay that delivered it counts as
-    /// a success.
-    #[tokio::test]
-    async fn post_stops_at_a_transient_rejection() {
-        let transient = mock_relay("200 OK", b"transient".to_vec()).await;
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&transient, &good];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-            .await
-            .expect("a transient rejection is not an error");
-
-        assert!(matches!(
-            outcome,
-            RelayOutcome::Transient(MockSession { expired: false }, reason)
-                if reason == "transient rejection"
-        ));
-        assert_eq!(good.requests(), 0);
-        assert_eq!(counts(&db, &transient), Some((1, 0)));
-        assert_eq!(counts(&db, &good), None);
-    }
-
-    /// A relay that stalls times out, counts as failing, and the request goes
-    /// through the next relay, whether it stalls before answering or partway
-    /// through the body.
-    #[tokio::test]
-    async fn stalling_relay_falls_through_to_the_next() {
-        let stalling = stalling_relay().await;
-        let mid_body = mid_response_stalling_relay(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_vec(),
-        )
-        .await;
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&stalling, &mid_body, &good];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (mut manager, db) = manager(&relays, tmp.path());
-        manager.relay_timeout = TEST_TIMEOUT;
-
-        let outcome = tokio::time::timeout(
-            HANG_GUARD,
-            manager.post_via_relays(urls(&relays), MockSession { expired: false }, &()),
-        )
-        .await
-        .expect("the stalling relays should time out")
-        .expect("the third relay should work");
-
-        assert!(matches!(outcome, RelayOutcome::Done(body) if body == b"response"));
-        assert_eq!((stalling.requests(), mid_body.requests(), good.requests()), (1, 1, 1));
-        assert_eq!(counts(&db, &good), Some((1, 0)));
-        for relay in [&stalling, &mid_body] {
-            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
-            let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
-            assert!(last_error.contains("timed out"), "unexpected error: {last_error}");
-        }
-    }
-
-    /// A body longer than an OHTTP response counts against the relay, whether
-    /// or not the relay declared its length up front.
-    #[tokio::test]
-    async fn oversized_body_falls_through_to_the_next_relay() {
-        let oversized = vec![0u8; MAX_RESPONSE_BYTES + 1];
-        let declared = mock_relay("200 OK", oversized.clone()).await;
-        let mut undeclared_response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-        undeclared_response.extend_from_slice(&oversized);
-        let undeclared = mock_relay_raw(undeclared_response).await;
-        let good = mock_relay("200 OK", vec![0u8; MAX_RESPONSE_BYTES]).await;
-        let relays = [&declared, &undeclared, &good];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-            .await
-            .expect("the last relay should work");
-
-        assert!(matches!(outcome, RelayOutcome::Done(body) if body.len() == MAX_RESPONSE_BYTES));
-        for relay in [&declared, &undeclared] {
-            assert_eq!(counts(&db, relay), Some((0, 1)), "{}", relay.url);
-            let last_error = stats_for(&db, relay).and_then(|s| s.last_error).unwrap_or_default();
-            assert!(last_error.contains("longer than"), "unexpected error: {last_error}");
-        }
-        assert_eq!(counts(&db, &good), Some((1, 0)));
-    }
-
-    /// When every relay fails, the session is handed back to retry later
-    /// with the last relay's error, however the relays failed.
-    #[tokio::test]
-    async fn post_returns_the_session_when_every_relay_fails() {
-        let error_status = mock_relay("503 Service Unavailable", vec![]).await;
-        let bad_gateway = mock_relay("502 Bad Gateway", vec![]).await;
-        let undecapsulated = mock_relay("200 OK", b"decapsulation".to_vec()).await;
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&[&error_status, &bad_gateway, &undecapsulated], tmp.path());
-
-        for (relays, last_error) in [
-            (vec![&error_status, &bad_gateway], "502"),
-            (vec![&bad_gateway, &undecapsulated], "decapsulation failure"),
-        ] {
-            let outcome = manager
-                .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-                .await
-                .expect("failing relays are not an error");
-
-            let RelayOutcome::Transient(MockSession { expired: false }, reason) = outcome else {
-                panic!("every relay failed, so the session should be handed back");
-            };
-            assert!(reason.contains("via all 2 relays"), "unexpected reason: {reason}");
-            assert!(reason.contains(last_error), "unexpected reason: {reason}");
-        }
-        assert_eq!(counts(&db, &error_status), Some((0, 1)));
-        assert_eq!(counts(&db, &bad_gateway), Some((0, 2)));
-        assert_eq!(counts(&db, &undecapsulated), Some((0, 1)));
-    }
-
-    /// With no relays there is nothing to retry, so the request fails.
-    #[tokio::test]
-    async fn post_fails_without_relays() {
-        let configured = mock_relay("200 OK", b"response".to_vec()).await;
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, _db) = manager(&[&configured], tmp.path());
-
-        let err = manager
-            .post_via_relays(Vec::new(), MockSession { expired: false }, &())
-            .await
-            .err()
-            .expect("there are no relays");
-
-        assert!(err.to_string().contains("No OHTTP relays"), "unexpected error: {err}");
-    }
-
-    /// A fatal rejection has already been persisted, so no other relay is
-    /// tried. The relay delivered the directory's response, so it counts as a
-    /// success.
-    #[tokio::test]
-    async fn post_stops_at_a_fatal_rejection() {
-        let fatal = mock_relay("200 OK", b"fatal".to_vec()).await;
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&fatal, &good];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
-            .await
-            .expect("a fatal rejection is returned as an outcome");
-
-        assert!(matches!(outcome, RelayOutcome::Failed(e) if e == "fatal rejection"));
-        assert_eq!(good.requests(), 0);
-        assert_eq!(counts(&db, &fatal), Some((1, 0)));
-        assert_eq!(counts(&db, &good), None);
-    }
-
-    /// A receiver session polling `DIRECTORY` with the test OHTTP keys.
+    /// A receiver session polling `DIRECTORY` with the test OHTTP keys,
+    /// expiring after `expiry`.
     fn receiver_session(
         db: &Arc<Database>,
+        expiry: Duration,
     ) -> (payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>, ReceiverPersister)
     {
         let keys = payjoin::OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
@@ -975,35 +653,174 @@ mod tests {
         let persister = ReceiverPersister::new(db.clone()).expect("persister should open");
         let receiver = payjoin::receive::v2::ReceiverBuilder::new(address, DIRECTORY, keys)
             .expect("builder should accept the directory")
+            .with_expiration(expiry)
             .build()
             .save(&persister)
             .expect("session should save");
         (receiver, persister)
     }
 
-    /// A relay that answers with a correctly sized body it made up fails
-    /// OHTTP decapsulation. It counts against the relay, and the request
-    /// moves on to the next relay.
-    #[tokio::test]
-    async fn forged_reply_counts_against_the_relay() {
-        let forged =
-            mock_relay("200 OK", vec![0u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES]).await;
-        let gateway = mock_gateway_relay(202).await;
-        let relays = [&forged, &gateway];
-        let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-        let (receiver, persister) = receiver_session(&db);
+    /// How a scripted relay answers.
+    enum Script {
+        /// This HTTP response, as is.
+        Raw(Vec<u8>),
+        /// The directory's answer with this status, through the gateway.
+        Gateway(u16),
+    }
 
-        let outcome = manager
-            .post_via_relays(urls(&relays), receiver, &persister)
-            .await
-            .expect("an outcome should be returned");
+    /// A relay whose answer is set once a test knows its place in the
+    /// session's relay order, which depends on the relay URLs.
+    struct ScriptedRelay {
+        relay: MockRelay,
+        script: Arc<std::sync::OnceLock<Script>>,
+    }
+
+    async fn scripted_relays(count: usize) -> Vec<ScriptedRelay> {
+        let mut relays = Vec::new();
+        for _ in 0..count {
+            let script = Arc::new(std::sync::OnceLock::<Script>::new());
+            let answer = script.clone();
+            let relay = mock_relay_with(move |request| {
+                match answer.get().expect("the test scripts every relay it calls") {
+                    Script::Raw(response) => response.clone(),
+                    Script::Gateway(status) => http_response(
+                        "200 OK",
+                        &payjoin_test_utils::ohttp_gateway_status_response(request, *status),
+                    ),
+                }
+            })
+            .await;
+            relays.push(ScriptedRelay { relay, script });
+        }
+        relays
+    }
+
+    /// Start a manager and a receiver session with `scripts.len()` relays,
+    /// scripted in the session's relay order. Returns the relays in that
+    /// order.
+    async fn scripted_session(
+        scripts: Vec<Script>,
+        db_dir: &Path,
+    ) -> (
+        MailroomManager,
+        Arc<Database>,
+        payjoin::receive::v2::Receiver<payjoin::receive::v2::Initialized>,
+        ReceiverPersister,
+        Vec<MockRelay>,
+    ) {
+        let relays = scripted_relays(scripts.len()).await;
+        let (manager, db) = manager(&relays.iter().map(|r| &r.relay).collect::<Vec<_>>(), db_dir);
+        let (receiver, persister) = receiver_session(&db, Duration::from_secs(600));
+        let order =
+            receiver.relays(&relays.iter().map(|r| r.relay.url.clone()).collect::<Vec<_>>());
+        let mut ordered = Vec::new();
+        let mut relays: Vec<Option<ScriptedRelay>> = relays.into_iter().map(Some).collect();
+        for (url, script) in order.iter().zip(scripts) {
+            let relay = relays
+                .iter_mut()
+                .find(|r| r.as_ref().is_some_and(|r| &r.relay.url == url))
+                .and_then(Option::take)
+                .expect("every relay is in the order");
+            assert!(relay.script.set(script).is_ok());
+            ordered.push(relay.relay);
+        }
+        (manager, db, receiver, persister, ordered)
+    }
+
+    fn requests(relays: &[MockRelay]) -> Vec<usize> {
+        relays.iter().map(MockRelay::requests).collect()
+    }
+
+    /// An error status, a truncated body and a response that fails OHTTP
+    /// decapsulation each move on to the next relay in the session's order
+    /// and count as failures.
+    #[tokio::test]
+    async fn post_falls_through_to_a_relay_that_works() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let truncated =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".to_vec();
+        let forged =
+            http_response("200 OK", &vec![0u8; payjoin::directory::ENCAPSULATED_MESSAGE_BYTES]);
+        let (manager, db, receiver, persister, relays) = scripted_session(
+            vec![
+                Script::Raw(http_response("503 Service Unavailable", &[])),
+                Script::Raw(truncated),
+                Script::Raw(forged),
+                Script::Gateway(202),
+            ],
+            tmp.path(),
+        )
+        .await;
+
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("an outcome is returned");
 
         assert!(matches!(outcome, RelayOutcome::Done(OptionalTransitionOutcome::Stasis(_))));
-        assert_eq!(counts(&db, &forged), Some((0, 1)));
-        assert_eq!(counts(&db, &gateway), Some((1, 0)));
-        let last_error = stats_for(&db, &forged).and_then(|s| s.last_error).unwrap_or_default();
-        assert!(last_error.contains("Decapsulation"), "unexpected error: {last_error}");
+        assert_eq!(requests(&relays), [1, 1, 1, 1]);
+        let counts: Vec<_> = relays.iter().map(|r| counts(&db, r)).collect();
+        assert_eq!(counts, [Some((0, 1)), Some((0, 1)), Some((0, 1)), Some((1, 0))]);
+        let last_error = stats_for(&db, &relays[2]).and_then(|s| s.last_error).unwrap_or_default();
+        assert!(last_error.contains("not the directory's"), "unexpected error: {last_error}");
+    }
+
+    /// A relay that redirects counts as failed, and the request is not sent
+    /// on to the server it names.
+    #[tokio::test]
+    async fn redirecting_relay_counts_as_failed() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let elsewhere = mock_relay("202 Accepted", vec![]).await;
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            elsewhere.url
+        );
+        let (manager, db, receiver, persister, relays) = scripted_session(
+            vec![Script::Raw(redirect.into_bytes()), Script::Gateway(202)],
+            tmp.path(),
+        )
+        .await;
+
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("an outcome is returned");
+
+        assert!(matches!(outcome, RelayOutcome::Done(OptionalTransitionOutcome::Stasis(_))));
+        assert_eq!(elsewhere.requests(), 0);
+        assert_eq!(counts(&db, &relays[0]), Some((0, 1)));
+    }
+
+    /// A relay that failed is left out of the next request, so a relay that
+    /// stalls costs one timeout and not one per poll, unless every relay
+    /// failed recently.
+    #[tokio::test]
+    async fn failed_relay_is_left_out_of_later_requests() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let (manager, _db, receiver, persister, relays) = scripted_session(
+            vec![Script::Raw(http_response("503 Service Unavailable", &[])), Script::Gateway(202)],
+            tmp.path(),
+        )
+        .await;
+
+        for _ in 0..2 {
+            let outcome = manager
+                .post_via_relay(receiver.clone(), &persister)
+                .await
+                .expect("an outcome is returned");
+            assert!(matches!(outcome, RelayOutcome::Done(_)));
+        }
+        assert_eq!(requests(&relays), [1, 2]);
+
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let down = || Script::Raw(http_response("503 Service Unavailable", &[]));
+        let (manager, _db, receiver, persister, relays) =
+            scripted_session(vec![down(), down()], tmp.path()).await;
+        for _ in 0..2 {
+            let outcome = manager
+                .post_via_relay(receiver.clone(), &persister)
+                .await
+                .expect("an outcome is returned");
+            assert!(matches!(outcome, RelayOutcome::Transient(..)));
+        }
+        assert_eq!(requests(&relays), [2, 2]);
     }
 
     /// An error status inside a response that passed OHTTP decapsulation came
@@ -1011,59 +828,97 @@ mod tests {
     /// another relay, and the relay that delivered it counts as a success.
     #[tokio::test]
     async fn directory_error_status_stops_at_the_relay() {
-        let gateway = mock_gateway_relay(503).await;
-        let other = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&gateway, &other];
         let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
-        let (receiver, persister) = receiver_session(&db);
+        let (manager, db, receiver, persister, relays) =
+            scripted_session(vec![Script::Gateway(503), Script::Gateway(202)], tmp.path()).await;
 
-        let outcome = manager
-            .post_via_relays(urls(&relays), receiver, &persister)
-            .await
-            .expect("an outcome should be returned");
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("an outcome is returned");
 
         assert!(
             matches!(&outcome, RelayOutcome::Transient(_, reason) if reason.contains("503")),
             "unexpected outcome"
         );
-        assert_eq!((gateway.requests(), other.requests()), (1, 0));
-        assert_eq!(counts(&db, &gateway), Some((1, 0)));
-        assert_eq!(counts(&db, &other), None);
+        assert_eq!(requests(&relays), [1, 0]);
+        assert_eq!(counts(&db, &relays[0]), Some((1, 0)));
+        assert_eq!(counts(&db, &relays[1]), None);
     }
 
-    /// A storage error stops without trying another relay, and is not
-    /// counted for or against the relay.
+    /// A fatal rejection has already been persisted, so no other relay is
+    /// tried. The relay delivered the directory's response, so it counts as a
+    /// success.
     #[tokio::test]
-    async fn post_stops_at_a_storage_error() {
-        let storage = mock_relay("200 OK", b"storage".to_vec()).await;
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
-        let relays = [&storage, &good];
+    async fn post_stops_at_a_fatal_rejection() {
         let tmp = tempfile::tempdir().expect("tempdir should be created");
-        let (manager, db) = manager(&relays, tmp.path());
+        let (manager, db, receiver, persister, relays) =
+            scripted_session(vec![Script::Gateway(400), Script::Gateway(202)], tmp.path()).await;
 
-        let outcome = manager
-            .post_via_relays(urls(&relays), MockSession { expired: false }, &())
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("an outcome is returned");
+
+        assert!(matches!(outcome, RelayOutcome::Failed(e) if e.is_fatal()));
+        assert_eq!(requests(&relays), [1, 0]);
+        assert_eq!(counts(&db, &relays[0]), Some((1, 0)));
+    }
+
+    /// When every relay fails, the session is handed back to retry later
+    /// with each relay's error.
+    #[tokio::test]
+    async fn post_returns_the_session_when_every_relay_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let down = || Script::Raw(http_response("503 Service Unavailable", &[]));
+        let (manager, db, receiver, persister, relays) =
+            scripted_session(vec![down(), down()], tmp.path()).await;
+
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("an outcome is returned");
+
+        let RelayOutcome::Transient(_, reason) = outcome else { panic!("unexpected outcome") };
+        assert!(reason.contains("every OHTTP relay failed"), "{reason}");
+        assert_eq!(reason.matches("503").count(), 2, "{reason}");
+        assert_eq!(counts(&db, &relays[0]), Some((0, 1)));
+        assert_eq!(counts(&db, &relays[1]), Some((0, 1)));
+    }
+
+    /// A relay run by the directory's operator is never used, so with no
+    /// other the request fails.
+    #[tokio::test]
+    async fn post_fails_without_an_independent_relay() {
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let _ = crate::install_crypto_provider();
+        let cli = Cli::parse_from([
+            "payjoin-cli",
+            "--ohttp-relays",
+            "http://relay.directory.invalid",
+            "--pj-directories",
+            DIRECTORY,
+            "history",
+        ]);
+        let config = Config::new(&cli).expect("config should be valid");
+        let db = Arc::new(
+            Database::create(tmp.path().join("payjoin.sqlite")).expect("database should open"),
+        );
+        let manager = MailroomManager::new(config, db.clone());
+        let (receiver, persister) = receiver_session(&db, Duration::from_secs(600));
+
+        let error = manager
+            .post_via_relay(receiver, &persister)
             .await
-            .expect("a storage error is returned as an outcome");
-
-        assert!(matches!(outcome, RelayOutcome::Failed(e) if e == "storage error"));
-        assert_eq!(good.requests(), 0);
-        assert_eq!(counts(&db, &storage), None);
-        assert_eq!(counts(&db, &good), None);
+            .map(|_| ())
+            .expect_err("no relay may carry the request");
+        assert!(error.to_string().contains("independent"), "{error}");
     }
 
     /// An expired session sends nothing and records nothing.
     #[tokio::test]
     async fn post_stops_when_the_session_has_expired() {
-        let good = mock_relay("200 OK", b"response".to_vec()).await;
         let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let good = mock_gateway_relay(202).await;
         let (manager, db) = manager(&[&good], tmp.path());
+        let (receiver, persister) = receiver_session(&db, Duration::ZERO);
 
-        let outcome = manager
-            .post_via_relays(urls(&[&good]), MockSession { expired: true }, &())
-            .await
-            .expect("expiry is returned as an outcome");
+        let outcome =
+            manager.post_via_relay(receiver, &persister).await.expect("expiry is an outcome");
 
         assert!(matches!(outcome, RelayOutcome::Expired));
         assert_eq!(good.requests(), 0);
