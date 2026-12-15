@@ -557,6 +557,81 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             print("Caught:", e)
             raise
 
+    async def test_poll_fails_over_in_the_session_relay_order(self):
+        """A wallet's whole relay loop: try the session's relays in order,
+        move on only when a relay fails, and stop at the directory's answer."""
+        services = TestServices.initialize()
+        services.wait_for_services_ready()
+        directory = services.directory_url()
+        live = services.ohttp_relay_url()
+        ohttp_keys = await fetch_ohttp_keys(live, directory, services.cert())
+        address = json.loads(self.receiver.call("getnewaddress", []))
+        # Nothing listens on the discard port, so this relay always fails.
+        dead = "http://127.0.0.1:9"
+        # Each session has its own order. Take one that puts the dead relay
+        # first, so the loop has to fail over. Each try does so half the time.
+        for _ in range(64):
+            persister = InMemoryReceiverPersister()
+            session = self.create_receiver_context(
+                address, directory, ohttp_keys, persister
+            )
+            relays = session.relays([dead, live, directory])
+            if relays[0] == dead + "/":
+                break
+        else:
+            self.fail("no session put the dead relay first")
+
+        # The directory is never its own relay, and the order is the session's.
+        self.assertEqual(sorted(relays), sorted([dead + "/", live + "/"]))
+        self.assertEqual(session.relays([live, dead]), relays)
+
+        def relay_failed(error: ReceiverPersistedError) -> bool:
+            return (
+                isinstance(error, ReceiverPersistedError.Transient)
+                and isinstance(error[0], ReceiverError.Protocol)
+                and error[0][0].is_ohttp_decapsulation_failure()
+            )
+
+        # A body that fails OHTTP decapsulation is the relay's fault.
+        req = session.create_poll_request(live)
+        with self.assertRaises(ReceiverPersistedError) as garbage:
+            session.process_response(
+                bytes(max_relay_response_bytes()), req.client_response
+            ).save(persister)
+        self.assertTrue(relay_failed(garbage.exception))
+
+        tried = []
+        outcome = None
+        async with httpx2.AsyncClient(
+            timeout=relay_timeout_seconds(), trust_env=False
+        ) as http:
+            for relay in relays:
+                tried.append(relay)
+                req = session.create_poll_request(relay)
+                try:
+                    response = await http.post(
+                        req.request.url,
+                        headers={"Content-Type": req.request.content_type},
+                        content=req.request.body,
+                    )
+                    response.raise_for_status()
+                except httpx2.HTTPError:
+                    continue
+                if len(response.content) > max_relay_response_bytes():
+                    continue
+                try:
+                    outcome = session.process_response(
+                        response.content, req.client_response
+                    ).save(persister)
+                except ReceiverPersistedError as e:
+                    if relay_failed(e):
+                        continue
+                    raise
+                break
+        self.assertIsNotNone(outcome)
+        self.assertTrue(outcome.is_STASIS())
+        self.assertEqual(tried, [dead + "/", live + "/"])
+
     async def test_integration_v2_to_v2_callback(self):
         await self._run_integration_v2_to_v2("callback")
 

@@ -11,7 +11,7 @@ pub use crate::error::{ImplementationError, SerdeJsonError};
 use crate::ohttp::ClientResponse;
 use crate::request::Request;
 use crate::send::error::{SenderError, SenderPersistedError, SenderReplayError};
-use crate::uri::PjUri;
+use crate::uri::{PjUri, UrlParseError};
 use crate::validation::{validate_amount_sat, validate_fee_rate_sat_per_kwu};
 
 pub mod error;
@@ -376,6 +376,13 @@ pub enum PqKeyFetchStep {
 
 #[uniffi::export]
 impl PqKeyFetch {
+    /// The relays in `relays` to send the fetch through, in the order to try them. A session
+    /// built with the keys this fetch returns keeps the same order. See
+    /// [`payjoin::send::v2::PqKeyFetch::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Construct an OHTTP encapsulated request for the receiver's key message.
     pub fn create_request(
         &self,
@@ -603,6 +610,13 @@ impl WithReplyKeyTransition {
 
 #[uniffi::export]
 impl WithReplyKey {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them, the same after a resume. See
+    /// [`payjoin::send::v2::Sender::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Construct serialized Request and Context from a Payjoin Proposal.
     ///
     /// Important: This request must not be retried or reused on failure.
@@ -726,6 +740,13 @@ impl_save_for_transition!(PollingForProposalTransition, PollingForProposalTransi
 
 #[uniffi::export]
 impl PollingForProposal {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them, the same after a resume. See
+    /// [`payjoin::send::v2::Sender::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     pub fn create_poll_request(
         &self,
         ohttp_relay: String,

@@ -15,6 +15,7 @@ pub use crate::error::{FfiValidationError, ImplementationError, SerdeJsonError};
 use crate::ohttp::OhttpKeys;
 use crate::receive::error::{ReceiverPersistedError, ReceiverReplayError};
 use crate::uri::error::FeeRateError;
+use crate::uri::UrlParseError;
 use crate::validation::{
     validate_amount_sat, validate_expiration_secs, validate_fee_rate_sat_per_kwu_opt,
     validate_fee_rate_sat_per_vb_opt, validate_optional_script, validate_script_bytes,
@@ -272,6 +273,13 @@ impl_resolution_for_receiver!(Monitor);
 
 #[uniffi::export]
 impl HasReplyableError {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them, the same after a resume. See
+    /// [`payjoin::receive::v2::Receiver::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Cancel the Payjoin session without posting the receiver error response.
     ///
     /// Returns an [`CancelTransition`] that, once persisted, yields either
@@ -756,6 +764,13 @@ pub enum PqKeyPostStep {
 
 #[uniffi::export]
 impl PqReceiverBuilder {
+    /// The relays in `relays` to send the key message through, in the order to try them, which
+    /// is the order of the session that storing it starts. See
+    /// [`payjoin::receive::v2::PqReceiverBuilder::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Construct an OHTTP encapsulated POST request that stores the key message at the directory.
     ///
     /// The key message is the same every time, so posting it again is harmless.
@@ -901,6 +916,13 @@ pub struct RequestResponse {
 
 #[uniffi::export]
 impl Initialized {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them, the same after a resume. See
+    /// [`payjoin::receive::v2::Receiver::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Construct an OHTTP encapsulated GET request, polling the mailbox for the Original PSBT
     pub fn create_poll_request(
         &self,
@@ -1911,6 +1933,13 @@ impl_save_for_transition!(PayjoinProposalTransition, Monitor);
 
 #[uniffi::export]
 impl PayjoinProposal {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them, the same after a resume. See
+    /// [`payjoin::receive::v2::Receiver::relays`].
+    pub fn relays(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        crate::relay::ordered(relays, |relays| self.0.relays(relays))
+    }
+
     /// Returns the finalized payjoin proposal PSBT.
     pub fn psbt(&self) -> String {
         <PayjoinProposal as Into<
