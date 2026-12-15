@@ -280,6 +280,23 @@ impl<State> core::ops::DerefMut for Sender<State> {
 impl<State> Sender<State> {
     /// The endpoint in the Payjoin URI
     pub fn endpoint(&self) -> String { self.session_context.pj_param.endpoint().to_string() }
+
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them: send each request through the first one that
+    /// works.
+    ///
+    /// Relays not [`is_independent`](crate::relay::is_independent) of the
+    /// receiver's directory are left out. The order comes from the session's
+    /// reply key, so it is the same for every request and after a resume,
+    /// and differs between sessions. See [`crate::relay`] for why.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> {
+        let context = &self.session_context;
+        crate::relay::relay_order(
+            context.pj_param.directory(),
+            relays,
+            &context.reply_key.to_bytes(),
+        )
+    }
 }
 
 impl<S: State> Sender<S> {
@@ -865,6 +882,45 @@ mod test {
         assert!(!api_error.is_ohttp_decapsulation_failure());
         assert_nothing_persisted(&persister);
         Ok(())
+    }
+
+    /// The order leaves out the receiver's directory, even upper case as in
+    /// the URI, and comes back unchanged when the session is resumed.
+    #[test]
+    #[allow(deprecated)]
+    fn relays_leave_out_the_directory_and_survive_a_resume() {
+        let ohttp_keys = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("valid ohttp keys");
+        let address = Address::from_str("2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7")
+            .expect("valid address")
+            .assume_checked();
+        let pj_uri = ReceiverBuilder::new(address, "https://PJ.EXAMPLE.COM", ohttp_keys)
+            .expect("constructor on test vector should not fail")
+            .build()
+            .save(&InMemoryPersister::default())
+            .expect("receiver should succeed")
+            .pj_uri();
+        let persister = InMemoryPersister::default();
+        let sender = SenderBuilder::new(PARSED_ORIGINAL_PSBT.clone(), pj_uri)
+            .build_recommended(FeeRate::BROADCAST_MIN)
+            .expect("build on test vector should succeed")
+            .save(&persister)
+            .expect("sender should succeed");
+        let relays: Vec<Url> =
+            ["https://relay.example.com", "https://a.example", "https://b.example"]
+                .iter()
+                .map(|r| Url::parse(r).expect("valid URL"))
+                .collect();
+
+        let ordered = sender.relays(&relays);
+        assert_eq!(ordered.len(), 2);
+        assert!(!ordered.contains(&relays[0]));
+        let (SendSession::WithReplyKey(resumed), _) =
+            replay_event_log(&persister).expect("replay should succeed")
+        else {
+            panic!("the session should resume where it was");
+        };
+        assert_eq!(resumed.relays(&relays), ordered);
     }
 
     #[test]

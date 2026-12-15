@@ -601,6 +601,25 @@ impl<State> core::ops::DerefMut for Receiver<State> {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
 }
 
+impl<State> Receiver<State> {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them: send each request through the first one that
+    /// works.
+    ///
+    /// Relays not [`is_independent`](crate::relay::is_independent) of the
+    /// session's directory are left out. The order comes from the session's
+    /// secret key, so it is the same for every request and after a resume,
+    /// and differs between sessions. See [`crate::relay`] for why.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> {
+        let context = &self.session_context;
+        crate::relay::relay_order(
+            &context.directory,
+            relays,
+            &context.receiver_key.secret_key().to_bytes(),
+        )
+    }
+}
+
 /// The fallback transaction for cancelled or failed receiver session.
 ///
 /// See [`Receiver<PendingFallback>`] for further documentation.
@@ -3533,6 +3552,32 @@ pub mod test {
             Ok(_) => panic!("Expected session expiration error, got success"),
         }
         Ok(())
+    }
+
+    /// A resumed session keeps its order of relays.
+    #[test]
+    fn relays_follow_the_session_across_a_resume() {
+        let relays: Vec<Url> = (0..8)
+            .map(|i| Url::parse(&format!("https://relay{i}.example")).expect("valid URL"))
+            .collect();
+        let persister = InMemoryPersister::default();
+        let receiver = ReceiverBuilder::new(
+            SHARED_CONTEXT.address.clone(),
+            SHARED_CONTEXT.directory.as_str(),
+            SHARED_CONTEXT.ohttp_keys.clone(),
+        )
+        .expect("constructor on test vector should not fail")
+        .build()
+        .save(&persister)
+        .expect("Persister shouldn't fail");
+        let (ReceiveSession::Initialized(resumed), _) =
+            replay_event_log(&persister).expect("replay should succeed")
+        else {
+            panic!("the session should resume where it was");
+        };
+        let ordered = receiver.relays(&relays);
+        assert_eq!(ordered.len(), relays.len());
+        assert_eq!(resumed.relays(&relays), ordered);
     }
 
     #[test]
