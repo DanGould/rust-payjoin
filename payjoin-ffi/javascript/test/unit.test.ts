@@ -39,6 +39,20 @@ const OHTTP_KEYS = new Uint8Array([
     0x00, 0x03,
 ]).buffer;
 
+// A directory's key configuration list: OHTTP_KEYS and an ML-KEM-768
+// configuration.
+const CONFIG_LIST = (() => {
+    const pqConfig = new Uint8Array(3 + 1184 + 6);
+    pqConfig.set([0x01, 0x00, 0x41]);
+    pqConfig.set([0x00, 0x04, 0x00, 0x01, 0x00, 0x03], 3 + 1184);
+    const entries = [new Uint8Array(OHTTP_KEYS), pqConfig].flatMap((config) => [
+        config.length >> 8,
+        config.length & 0xff,
+        ...config,
+    ]);
+    return new Uint8Array(entries).buffer;
+})();
+
 // A consensus-encoded transaction with one input and one output. It spends
 // nothing a fresh session holds.
 const UNRELATED_TX = new Uint8Array(
@@ -182,6 +196,34 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 .save(senderPersister);
 
             assert.ok(withReplyKey, "Sender should be created successfully");
+        });
+    });
+
+    describe(`[${name}] Post-quantum tests`, () => {
+        const receiverBuilder = (ohttpKeys: ArrayBuffer) =>
+            new payjoin.ReceiverBuilder(
+                "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+                "https://example.com",
+                payjoin.OhttpKeys.decode(ohttpKeys),
+            );
+
+        test("post-quantum needs a post-quantum configuration", () => {
+            assert.equal(receiverBuilder(OHTTP_KEYS).postQuantum(), undefined);
+            assert.ok(receiverBuilder(CONFIG_LIST).postQuantum());
+        });
+
+        test("retry carries the error", () => {
+            const pqBuilder = receiverBuilder(CONFIG_LIST).postQuantum();
+            assert.ok(pqBuilder);
+            const request = pqBuilder.createKeyRequest("https://example.com");
+            const step = pqBuilder.processKeyResponse(
+                new Uint8Array(1).buffer,
+                request.clientResponse,
+            );
+            assert.ok(payjoin.PqKeyPostStep.Retry.instanceOf(step));
+            assert.ok(step.inner.inner.isOhttpDecapsulationFailure());
+            // The builder is still there to ask again.
+            pqBuilder.createKeyRequest("https://example.com");
         });
     });
 

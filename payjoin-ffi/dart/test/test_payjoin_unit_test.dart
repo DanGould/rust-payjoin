@@ -15,6 +15,36 @@ final unrelatedTx = Uint8List.fromList(
   ),
 );
 
+final ohttpKeys = Uint8List.fromList(
+  hex.decode(
+    "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003",
+  ),
+);
+
+/// A directory's key configuration list: [ohttpKeys] and an ML-KEM-768
+/// configuration.
+Uint8List configList() {
+  final pqConfig = [
+    ...[0x01, 0x00, 0x41],
+    ...Uint8List(1184),
+    ...[0x00, 0x04, 0x00, 0x01, 0x00, 0x03],
+  ];
+  return Uint8List.fromList([
+    for (final config in [ohttpKeys, pqConfig]) ...[
+      config.length >> 8,
+      config.length & 0xff,
+      ...config,
+    ],
+  ]);
+}
+
+payjoin.ReceiverBuilder receiverBuilder(Uint8List keys) =>
+    payjoin.ReceiverBuilder(
+      address: "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+      directory: "https://example.com",
+      ohttpKeys: payjoin.OhttpKeys.decode(bytes: keys),
+    );
+
 void main() {
   group('Test URIs', () {
     test('Test url userinfo rejection', () {
@@ -161,6 +191,29 @@ void main() {
         isA<payjoin.WithReplyKeySendSession>(),
         reason: "sender should be in WithReplyKey state",
       );
+    });
+  });
+
+  group("Test Post-Quantum", () {
+    test("Test post-quantum needs a post-quantum configuration", () {
+      expect(receiverBuilder(ohttpKeys).postQuantum(), isNull);
+      expect(receiverBuilder(configList()).postQuantum(), isNotNull);
+    });
+
+    test("Test retry carries the error", () {
+      final pqBuilder = receiverBuilder(configList()).postQuantum()!;
+      final request = pqBuilder.createKeyRequest(
+        ohttpRelay: "https://example.com",
+      );
+      final step = pqBuilder.processKeyResponse(
+        body: Uint8List(1),
+        ctx: request.clientResponse,
+      );
+      expect(step, isA<payjoin.RetryPqKeyPostStep>());
+      final retry = step as payjoin.RetryPqKeyPostStep;
+      expect(retry.inner.isOhttpDecapsulationFailure(), isTrue);
+      // The builder is still there to ask again.
+      pqBuilder.createKeyRequest(ohttpRelay: "https://example.com");
     });
   });
 

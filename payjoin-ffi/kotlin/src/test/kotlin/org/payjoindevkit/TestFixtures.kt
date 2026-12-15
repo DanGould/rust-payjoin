@@ -7,6 +7,15 @@ internal val ohttpKeysData: ByteArray =
         "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003",
     )
 
+/** A directory's key configuration list: [ohttpKeysData] and an ML-KEM-768 configuration. */
+internal val configListData: ByteArray =
+    listOf(
+        ohttpKeysData,
+        byteArrayOf(0x01, 0x00, 0x41) + ByteArray(1184) + byteArrayOf(0x00, 0x04, 0x00, 0x01, 0x00, 0x03),
+    ).map { config ->
+        byteArrayOf((config.size shr 8).toByte(), config.size.toByte()) + config
+    }.reduce(ByteArray::plus)
+
 /** A consensus-encoded transaction with one input and one output. It spends nothing a fresh session holds. */
 internal val unrelatedTx: ByteArray =
     HexFormat.of().parseHex(
