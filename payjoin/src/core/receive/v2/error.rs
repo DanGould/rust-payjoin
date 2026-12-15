@@ -82,6 +82,8 @@ pub(crate) enum InternalCreateRequestError {
     OhttpEncapsulation(OhttpEncapsulationError),
     /// The session has expired
     Expired(Time),
+    /// The relay is run by the operator of the directory it would reach
+    RelayNotIndependent,
 }
 
 impl fmt::Display for CreateRequestError {
@@ -93,6 +95,11 @@ impl fmt::Display for CreateRequestError {
             Hpke(e) => write!(f, "v2 error: {e}"),
             OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
             Expired(_expiration) => write!(f, "session expired"),
+            RelayNotIndependent => write!(
+                f,
+                "the OHTTP relay is run by the operator of the directory, so it could link \
+                 the client's IP address to its mailbox"
+            ),
         }
     }
 }
@@ -105,7 +112,7 @@ impl error::Error for CreateRequestError {
             Url(e) => Some(e),
             Hpke(e) => Some(e),
             OhttpEncapsulation(e) => Some(e),
-            Expired(_) => None,
+            Expired(_) | RelayNotIndependent => None,
         }
     }
 }

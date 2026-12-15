@@ -339,8 +339,10 @@ mod tests {
             .build()
             .save(&persister)
             .expect("in-memory persister is infallible");
-        let expired =
-            receiver.create_poll_request(EXAMPLE_URL).map(|_| ()).expect_err("session is expired");
+        let expired = receiver
+            .create_poll_request("https://relay.example.org")
+            .map(|_| ())
+            .expect_err("session is expired");
         assert!(ReceiverCreateRequestError::from(expired).is_expired());
     }
 
@@ -369,7 +371,8 @@ mod tests {
             .expect("in-memory persister is infallible");
 
         // A right-sized garbage body fails OHTTP decapsulation.
-        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let (_req, ctx) =
+            receiver.create_poll_request("https://relay.example.org").expect("valid poll request");
         let err = receiver
             .process_response(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx)
             .save(&persister)
@@ -407,7 +410,8 @@ mod tests {
 
         // An undersized directory response fails the size check, which is
         // retryable, so the binding error classifies it as transient.
-        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let (_req, ctx) =
+            receiver.create_poll_request("https://relay.example.org").expect("valid poll request");
         let err = receiver
             .clone()
             .process_response(&[0u8; 1], ctx)
@@ -418,7 +422,8 @@ mod tests {
 
         // A right-sized garbage body fails OHTTP decapsulation. The relay may
         // have sent it, so it is retryable too.
-        let (_req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let (_req, ctx) =
+            receiver.create_poll_request("https://relay.example.org").expect("valid poll request");
         let err = receiver
             .clone()
             .process_response(&[0u8; ENCAPSULATED_MESSAGE_BYTES], ctx)
@@ -429,7 +434,8 @@ mod tests {
 
         // A response from the directory's gateway that is not valid bhttp is
         // fatal, so the binding error classifies it as fatal.
-        let (req, ctx) = receiver.create_poll_request(EXAMPLE_URL).expect("valid poll request");
+        let (req, ctx) =
+            receiver.create_poll_request("https://relay.example.org").expect("valid poll request");
         // All zeros parse as a bhttp request, which has no response status.
         let response = payjoin_test_utils::ohttp_gateway_response(&req.body, &[]);
         let err = receiver

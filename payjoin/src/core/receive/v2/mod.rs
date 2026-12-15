@@ -89,14 +89,18 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, crate::into_url::Error> {
-        let relay_base = ohttp_relay.into_url()?;
+    fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
+        let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+        if !crate::relay::is_independent(&relay_base, &self.directory) {
+            return Err(InternalCreateRequestError::RelayNotIndependent);
+        }
 
         // Only reveal scheme and authority to the relay
-        let directory_base = self.directory.join("/")?;
+        let url_error = |e: crate::UrlParseError| InternalCreateRequestError::Url(e.into());
+        let directory_base = self.directory.join("/").map_err(url_error)?;
 
         // Append that information as a path to the relay URL
-        Ok(relay_base.join(&format!("/{directory_base}"))?)
+        relay_base.join(&format!("/{directory_base}")).map_err(url_error)
     }
 
     /// The mailbox ID where the receiver expects the sender's Original PSBT.
@@ -2272,6 +2276,9 @@ pub mod test {
     use crate::receive::v2;
     use crate::ImplementationError;
 
+    /// An OHTTP relay run independently of the test directory, `EXAMPLE_URL`.
+    const RELAY: &str = "https://relay.example.org";
+
     pub(crate) static SHARED_CONTEXT: Lazy<SessionContext> = Lazy::new(|| SessionContext {
         address: Address::from_str("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4")
             .expect("valid address")
@@ -3106,7 +3113,7 @@ pub mod test {
             .expect_err("should have replyable error");
         let has_error = unchecked_proposal_err.fatal_state().expect("should have state");
 
-        let _err_req = has_error.create_error_request(EXAMPLE_URL)?;
+        let _err_req = has_error.create_error_request(RELAY)?;
         Ok(())
     }
 
@@ -3289,7 +3296,7 @@ pub mod test {
             session_context: SHARED_CONTEXT.clone(),
         };
 
-        let (_req, _ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (_req, _ctx) = receiver.create_error_request(RELAY)?;
 
         Ok(())
     }
@@ -3306,7 +3313,7 @@ pub mod test {
             session_context: context.clone(),
         };
 
-        let expiration = receiver.create_error_request(EXAMPLE_URL);
+        let expiration = receiver.create_error_request(RELAY);
 
         match expiration {
             Err(error) => assert_eq!(
@@ -3326,7 +3333,7 @@ pub mod test {
             error_reply: mock_err(),
             fallback_tx: Some(expected_tx.clone()),
         });
-        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_error_request(RELAY)?;
         let response = ohttp_gateway_status_response(&req.body, http::StatusCode::OK.as_u16());
         let persister = InMemoryPersister::<SessionEvent>::default();
 
@@ -3343,7 +3350,7 @@ pub mod test {
     #[test]
     fn process_error_response_success_without_fallback_closes_session() -> Result<(), BoxError> {
         let receiver = receiver(HasReplyableError { error_reply: mock_err(), fallback_tx: None });
-        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_error_request(RELAY)?;
         let response = ohttp_gateway_status_response(&req.body, http::StatusCode::OK.as_u16());
         let persister = InMemoryPersister::<SessionEvent>::default();
 
@@ -3362,7 +3369,7 @@ pub mod test {
             error_reply: mock_err(),
             fallback_tx: Some(mock_fallback_tx()),
         });
-        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_error_request(RELAY)?;
         let response =
             ohttp_gateway_status_response(&req.body, http::StatusCode::BAD_REQUEST.as_u16());
         let persister = InMemoryPersister::<SessionEvent>::default();
@@ -3382,7 +3389,7 @@ pub mod test {
     #[test]
     fn process_error_response_fatal_without_fallback_closes_session() -> Result<(), BoxError> {
         let receiver = receiver(HasReplyableError { error_reply: mock_err(), fallback_tx: None });
-        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_error_request(RELAY)?;
         let response =
             ohttp_gateway_status_response(&req.body, http::StatusCode::BAD_REQUEST.as_u16());
         let persister = InMemoryPersister::<SessionEvent>::default();
@@ -3403,7 +3410,7 @@ pub mod test {
             error_reply: mock_err(),
             fallback_tx: Some(mock_fallback_tx()),
         });
-        let (req, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_error_request(RELAY)?;
         let response = ohttp_gateway_status_response(
             &req.body,
             http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
@@ -3430,7 +3437,7 @@ pub mod test {
     #[test]
     fn undecapsulatable_response_to_poll_is_transient() -> Result<(), BoxError> {
         let receiver = receiver(Initialized {});
-        let (_, ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+        let (_, ctx) = receiver.create_poll_request(RELAY)?;
         let persister = InMemoryPersister::<SessionEvent>::default();
 
         let err = receiver
@@ -3448,7 +3455,7 @@ pub mod test {
     #[test]
     fn directory_server_error_to_poll_is_transient() -> Result<(), BoxError> {
         let receiver = receiver(Initialized {});
-        let (req, ctx) = receiver.create_poll_request(EXAMPLE_URL)?;
+        let (req, ctx) = receiver.create_poll_request(RELAY)?;
         let response = ohttp_gateway_status_response(
             &req.body,
             http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
@@ -3474,7 +3481,7 @@ pub mod test {
             payjoin_psbt: PARSED_PAYJOIN_PROPOSAL.clone(),
         };
         let proposal = receiver(PayjoinProposal { psbt_context });
-        let (_, ctx) = proposal.create_post_request(EXAMPLE_URL)?;
+        let (_, ctx) = proposal.create_post_request(RELAY)?;
         let persister = InMemoryPersister::<SessionEvent>::default();
 
         let err = proposal
@@ -3495,7 +3502,7 @@ pub mod test {
             error_reply: mock_err(),
             fallback_tx: Some(mock_fallback_tx()),
         });
-        let (_, ctx) = receiver.create_error_request(EXAMPLE_URL)?;
+        let (_, ctx) = receiver.create_error_request(RELAY)?;
         let persister = InMemoryPersister::<SessionEvent>::default();
 
         let err = receiver
@@ -3518,7 +3525,7 @@ pub mod test {
             payjoin_psbt: PARSED_PAYJOIN_PROPOSAL.clone(),
         };
         let proposal = receiver(PayjoinProposal { psbt_context });
-        let (req, ctx) = proposal.create_post_request(EXAMPLE_URL)?;
+        let (req, ctx) = proposal.create_post_request(RELAY)?;
         let response =
             ohttp_gateway_status_response(&req.body, http::StatusCode::BAD_REQUEST.as_u16());
         let persister = InMemoryPersister::<SessionEvent>::default();
@@ -3545,13 +3552,29 @@ pub mod test {
         let receiver =
             Receiver { state: PayjoinProposal { psbt_context }, session_context: context };
 
-        let expiration = receiver.create_post_request(EXAMPLE_URL);
+        let expiration = receiver.create_post_request(RELAY);
 
         match expiration {
             Err(error) => assert!(error.is_expired()),
             Ok(_) => panic!("Expected session expiration error, got success"),
         }
         Ok(())
+    }
+
+    /// A relay run by the directory's operator could link the receiver's IP
+    /// address to its mailbox, so no request is built through one, however
+    /// its host is written.
+    #[test]
+    fn requests_through_a_relay_of_the_directory_operator_are_refused() {
+        let initialized = receiver(Initialized {});
+        let has_error = receiver(HasReplyableError { error_reply: mock_err(), fallback_tx: None });
+        for relay in ["https://example.com", "https://ohttp.EXAMPLE.com"] {
+            let err = initialized.create_poll_request(relay).map(|_| ()).expect_err(relay);
+            assert!(err.to_string().contains("operator of the directory"), "{err}");
+            assert!(!err.is_expired());
+            has_error.create_error_request(relay).map(|_| ()).expect_err(relay);
+        }
+        assert!(initialized.create_poll_request(RELAY).is_ok());
     }
 
     /// A resumed session keeps its order of relays.

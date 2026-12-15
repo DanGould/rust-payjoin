@@ -252,6 +252,9 @@ pub struct SessionContext {
 impl SessionContext {
     fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, InternalCreateRequestError> {
         let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+        if !crate::relay::is_independent(&relay_base, self.pj_param.directory()) {
+            return Err(InternalCreateRequestError::RelayNotIndependent);
+        }
 
         // Only reveal scheme and authority to the relay
         let directory_base = self
@@ -767,6 +770,25 @@ mod test {
             request.url.to_string(),
             format!("{}/{}", EXAMPLE_URL, sender.session_context.pj_param.endpoint().join("/")?)
         );
+        Ok(())
+    }
+
+    /// The sender's requests reach the directory in the receiver's URI, so a
+    /// relay of that directory's operator is refused for each of them.
+    #[test]
+    fn requests_through_a_relay_of_the_directory_operator_are_refused() -> Result<(), BoxError> {
+        let expiration =
+            Time::from_now(Duration::from_secs(60)).expect("expiration should be valid");
+        let sender = create_sender_context(expiration)?;
+        let polling =
+            Sender { state: PollingForProposal, session_context: sender.session_context.clone() };
+        // The directory is http://localhost:1234.
+        for relay in ["http://localhost:1234", "http://LOCALHOST:1234/relay"] {
+            let err = sender.create_v2_post_request(relay).map(|_| ()).expect_err(relay);
+            assert!(err.to_string().contains("operator of the directory"), "{err}");
+            polling.create_poll_request(relay).map(|_| ()).expect_err(relay);
+        }
+        assert!(polling.create_poll_request("http://localhost:4321").is_ok());
         Ok(())
     }
 
