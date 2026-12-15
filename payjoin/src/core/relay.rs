@@ -7,11 +7,39 @@
 //!
 //! Operators are told apart by host name alone. That is all a client knows
 //! about a relay or directory before contacting it.
+//!
+//! Every relay a session uses also sees the client's IP address, and any of
+//! them colluding with the directory can link that address to the
+//! session's mailbox. So a session keeps one order of relays for all of its
+//! requests, including after it is resumed, and sends each request through
+//! the first relay in it that works: it is exposed to a colluding relay
+//! only if that relay comes first or every relay before it fails. A new
+//! order per request would reach every relay within a few requests.
+//! [`Receiver::relays`](crate::receive::v2::Receiver::relays) and
+//! [`Sender::relays`](crate::send::v2::Sender::relays) give a session that
+//! order.
+//!
+//! A relay has failed when the request through it does not complete, when
+//! its response is longer than
+//! [`ENCAPSULATED_MESSAGE_BYTES`](crate::directory::ENCAPSULATED_MESSAGE_BYTES),
+//! or when the response fails OHTTP decapsulation. Any other response came
+//! from the directory, which no other relay would change, so it is the
+//! session's to handle. A directory holds a poll on an empty mailbox open
+//! for up to 30 seconds, so a timeout must be longer than that, such as
+//! [`RELAY_TIMEOUT`].
 
+use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::key::rand::seq::SliceRandom;
 use bitcoin::key::rand::Rng;
 
 use crate::Url;
+
+/// How long a request through a relay may take, from connecting until the
+/// whole response has arrived, before the relay counts as failed.
+///
+/// BIP 77 says a directory should hold a poll on an empty mailbox open for
+/// 30 seconds, so this leaves room for that and for the relay's latency.
+pub const RELAY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The relays in `relays` that a session may use to reach `directory`, in a
 /// random order to try them in.
@@ -43,6 +71,28 @@ pub fn session_relays<R: Rng + ?Sized>(directory: &Url, relays: &[Url], rng: &mu
         relays.iter().filter(|relay| is_independent(relay, directory)).cloned().collect();
     relays.shuffle(rng);
     relays
+}
+
+/// The relays in `relays` that may carry requests to `directory`, in the
+/// order a session holding `secret` tries them.
+///
+/// Each relay's place comes from a hash of `secret` and the relay, so the
+/// same secret always gives the same order, adding or removing one relay
+/// leaves the others in the same order, and sessions with different secrets
+/// spread evenly over the relays. Changing the hash would move resumed
+/// sessions to other relays, so it must stay as it is.
+pub(crate) fn relay_order(directory: &Url, relays: &[Url], secret: &[u8]) -> Vec<Url> {
+    let rank = |relay: &Url| {
+        let mut engine = sha256::Hash::engine();
+        engine.input(b"payjoin relay order");
+        engine.input(secret);
+        engine.input(relay.as_str().as_bytes());
+        sha256::Hash::from_engine(engine)
+    };
+    let mut relays: Vec<&Url> =
+        relays.iter().filter(|relay| is_independent(relay, directory)).collect();
+    relays.sort_by_cached_key(|relay| rank(relay));
+    relays.into_iter().cloned().collect()
 }
 
 /// Whether `relay` and `directory` are run by independent operators, so
@@ -206,18 +256,53 @@ mod tests {
         assert!(session_relays(&directory, &relays[1..2], &mut thread_rng()).is_empty());
     }
 
+    fn order(directory: &str, relays: &[&str], secret: &[u8]) -> Vec<String> {
+        let relays: Vec<Url> = relays.iter().map(|r| url(r)).collect();
+        relay_order(&url(directory), &relays, secret).iter().map(Url::to_string).collect()
+    }
+
+    #[test]
+    fn relay_order_holds_only_the_independent_relays() {
+        let relays =
+            ["https://relay.two.example", "https://ohttp.one.example", "https://three.example"];
+        let mut ordered = order("https://pj.one.example", &relays, b"secret");
+        ordered.sort();
+        assert_eq!(ordered, ["https://relay.two.example/", "https://three.example/"]);
+        assert!(order("https://pj.one.example", &relays[1..2], b"secret").is_empty());
+    }
+
+    /// A resumed session gets the same order, whatever order the relays are
+    /// configured in, and a relay added later does not reorder the others.
+    #[test]
+    fn relay_order_depends_only_on_the_secret_and_the_relays() {
+        let directory = "https://pj.one.example";
+        let relays = ["https://two.example", "https://three.example", "https://four.example"];
+        let ordered = order(directory, &relays, b"secret");
+        let reversed: Vec<&str> = relays.iter().rev().copied().collect();
+        assert_eq!(order(directory, &reversed, b"secret"), ordered);
+        let mut more =
+            order(directory, &[&relays[..], &["https://five.example"]].concat(), b"secret");
+        more.retain(|relay| relay != "https://five.example/");
+        assert_eq!(more, ordered);
+    }
+
+    /// The order for a given secret is fixed, so that a session resumed by a
+    /// later version of this library keeps its relays.
+    #[test]
+    fn relay_order_is_pinned() {
+        let relays = ["https://a.example", "https://b.example/Path", "https://b.example/path"];
+        assert_eq!(
+            order("https://pj.one.example", &relays, &[7; 32]),
+            ["https://b.example/Path", "https://b.example/path", "https://a.example/"]
+        );
+    }
+
     /// No relay is favoured, so sessions spread across the relays.
     #[test]
     fn every_relay_leads_some_session() {
-        use bitcoin::key::rand::rngs::StdRng;
-        use bitcoin::key::rand::SeedableRng;
-
-        let directory = url("https://pj.one.example");
-        let relays =
-            [url("https://two.example"), url("https://three.example"), url("https://four.example")];
-        let mut rng = StdRng::seed_from_u64(0);
-        let firsts: std::collections::HashSet<String> = (0..64)
-            .map(|_| session_relays(&directory, &relays, &mut rng).remove(0).to_string())
+        let relays = ["https://two.example", "https://three.example", "https://four.example"];
+        let firsts: std::collections::HashSet<String> = (0u8..64)
+            .map(|secret| order("https://pj.one.example", &relays, &[secret]).remove(0))
             .collect();
         assert_eq!(firsts.len(), relays.len());
     }

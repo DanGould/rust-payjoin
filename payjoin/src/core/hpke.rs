@@ -88,7 +88,6 @@ impl HpkeSecretKey {
         Ok(Self(SecretKey::from_bytes(bytes)?))
     }
 
-    #[cfg(test)]
     pub(crate) fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes().to_vec() }
 
     /// `self + tweak` mod n, or `None` if `tweak` is not below the curve order or the sum is
