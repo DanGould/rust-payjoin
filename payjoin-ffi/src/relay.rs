@@ -17,30 +17,6 @@ pub fn relay_is_independent(relay: String, directory: String) -> Result<bool, Ur
     Ok(payjoin::relay::is_independent(&relay, &directory))
 }
 
-/// The relays in `relays` that a session may use to reach `directory`, in a
-/// random order to try them in, or none when no relay is independent of
-/// `directory`.
-///
-/// Call this once per session, not per request, and send each of the
-/// session's requests through the first relay in the order that works,
-/// moving on only when it fails. Every relay a session uses sees the
-/// client's IP address, and any of them colluding with the directory can
-/// link it to the session's mailbox. See [`payjoin::relay::session_relays`].
-#[uniffi::export]
-pub fn session_relays(
-    directory: String,
-    relays: Vec<String>,
-) -> Result<Vec<String>, UrlParseError> {
-    let directory = payjoin::Url::parse(&directory)?;
-    let relays =
-        relays.iter().map(|relay| payjoin::Url::parse(relay)).collect::<Result<Vec<_>, _>>()?;
-    let mut rng = payjoin::bitcoin::key::rand::thread_rng();
-    Ok(payjoin::relay::session_relays(&directory, &relays, &mut rng)
-        .into_iter()
-        .map(|relay| relay.to_string())
-        .collect())
-}
-
 /// How long, in seconds, a request through a relay may take before the
 /// relay counts as failed. See [`payjoin::relay::RELAY_TIMEOUT`].
 #[uniffi::export]
@@ -83,20 +59,6 @@ mod tests {
             Some("one.example".to_string())
         );
         assert_eq!(operator_domain("http://127.0.0.1:8080".to_string()).unwrap(), None);
-    }
-
-    #[test]
-    fn session_relays_leave_out_the_directory_operator() {
-        let relays =
-            vec!["https://relay.one.example".to_string(), "https://two.example".to_string()];
-        assert_eq!(
-            session_relays("https://PJ.ONE.EXAMPLE/".to_string(), relays.clone())
-                .expect("URLs should parse"),
-            ["https://two.example/"]
-        );
-        assert!(session_relays("not a url".to_string(), relays).is_err());
-        assert!(session_relays("https://one.example".to_string(), vec!["not a url".to_string()])
-            .is_err());
     }
 
     #[test]

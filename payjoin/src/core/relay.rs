@@ -29,8 +29,6 @@
 //! [`RELAY_TIMEOUT`].
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
-use bitcoin::key::rand::seq::SliceRandom;
-use bitcoin::key::rand::Rng;
 
 use crate::Url;
 
@@ -40,38 +38,6 @@ use crate::Url;
 /// BIP 77 says a directory should hold a poll on an empty mailbox open for
 /// 30 seconds, so this leaves room for that and for the relay's latency.
 pub const RELAY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
-
-/// The relays in `relays` that a session may use to reach `directory`, in a
-/// random order to try them in.
-///
-/// Call this once per session, not per request. Send each of the session's
-/// requests through the first relay in the order that works, and move on
-/// to the next only when it fails. Every relay a session uses sees the
-/// client's IP address, and any of them colluding with the directory can
-/// link that address to the session's mailbox. A new order per request
-/// would reach every relay within a few requests, while a session that
-/// keeps one relay is exposed only if that relay colludes.
-///
-/// Relays that are not [`is_independent`] of `directory` are left out, so
-/// the result is empty when none is.
-///
-/// ```
-/// use payjoin::bitcoin::key::rand::thread_rng;
-/// use payjoin::relay::session_relays;
-/// use payjoin::Url;
-///
-/// let url = |s| Url::parse(s).unwrap();
-/// let directory = url("https://pj.one.example");
-/// let relays = [url("https://relay.one.example"), url("https://two.example")];
-/// let session = session_relays(&directory, &relays, &mut thread_rng());
-/// assert_eq!(session, [url("https://two.example")]);
-/// ```
-pub fn session_relays<R: Rng + ?Sized>(directory: &Url, relays: &[Url], rng: &mut R) -> Vec<Url> {
-    let mut relays: Vec<Url> =
-        relays.iter().filter(|relay| is_independent(relay, directory)).cloned().collect();
-    relays.shuffle(rng);
-    relays
-}
 
 /// The relays in `relays` that may carry requests to `directory`, in the
 /// order a session holding `secret` tries them.
@@ -235,25 +201,6 @@ mod tests {
         assert!(!is_independent(&url("https://[::1]"), &url("https://[::1]:443")));
         assert!(!is_independent(&url("http://localhost"), &url("http://localhost/relay")));
         assert!(!is_independent(&url("http://localhost."), &url("http://LOCALHOST:80")));
-    }
-
-    #[test]
-    fn session_relays_are_the_independent_relays() {
-        use bitcoin::key::rand::thread_rng;
-
-        let directory = url("https://pj.one.example");
-        let relays = [
-            url("https://relay.two.example"),
-            url("https://ohttp.one.example"),
-            url("https://three.example"),
-        ];
-        let mut session: Vec<String> = session_relays(&directory, &relays, &mut thread_rng())
-            .iter()
-            .map(|relay| relay.to_string())
-            .collect();
-        session.sort();
-        assert_eq!(session, ["https://relay.two.example/", "https://three.example/"]);
-        assert!(session_relays(&directory, &relays[1..2], &mut thread_rng()).is_empty());
     }
 
     fn order(directory: &str, relays: &[&str], secret: &[u8]) -> Vec<String> {
