@@ -310,6 +310,10 @@ pub(crate) struct SenderPq {
     /// The PSK of every reply to this session's Message A. It is computed from Message A when the
     /// session is created and stored, so opening a reply never depends on rebuilding Message A.
     reply_secret: ReplySecret,
+    /// What the key fetch ordered its relays by, so the session keeps the fetch's order. Absent
+    /// in sessions stored before fetches had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_secret: Option<[u8; 32]>,
 }
 
 impl SenderPq {
@@ -327,7 +331,12 @@ impl SenderPq {
         hpke::rand_core::OsRng.fill_bytes(&mut encapsulation_seed);
         let (_, reply_secret) =
             seeded_message_a(&keys.ek, encapsulation_seed, body, reply_pk, receiver_pk)?;
-        Ok(Self { ek: keys.ek, encapsulation_seed, reply_secret })
+        Ok(Self {
+            ek: keys.ek,
+            encapsulation_seed,
+            reply_secret,
+            relay_secret: Some(keys.relay_secret),
+        })
     }
 
     /// Message A, whose inner layer is the same on every call so that any copy the receiver
@@ -375,6 +384,26 @@ impl<State> core::ops::DerefMut for Sender<State> {
 impl<State> Sender<State> {
     /// The endpoint in the Payjoin URI
     pub fn endpoint(&self) -> String { self.session_context.pj_param.endpoint().to_string() }
+
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them: send each request through the first one that
+    /// works.
+    ///
+    /// Relays not [`is_independent`](crate::relay::is_independent) of the
+    /// receiver's directory are left out. The order comes from the session's
+    /// reply key, so it is the same for every request and after a resume,
+    /// and differs between sessions. A session built with keys from a
+    /// [`PqKeyFetch`] keeps the order of [`PqKeyFetch::relays`] instead, so
+    /// that the fetch and the session go through the same relay. See
+    /// [`crate::relay`] for why.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> {
+        let context = &self.session_context;
+        let secret = match context.pq.as_ref().and_then(|pq| pq.relay_secret) {
+            Some(relay_secret) => relay_secret.to_vec(),
+            None => context.reply_key.to_bytes(),
+        };
+        crate::relay::relay_order(context.pj_param.directory(), relays, &secret)
+    }
 }
 
 impl<S: State> Sender<S> {
@@ -1032,6 +1061,45 @@ mod test {
         Ok(())
     }
 
+    /// The order leaves out the receiver's directory, even upper case as in
+    /// the URI, and comes back unchanged when the session is resumed.
+    #[test]
+    #[allow(deprecated)]
+    fn relays_leave_out_the_directory_and_survive_a_resume() {
+        let ohttp_keys = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("valid ohttp keys");
+        let address = Address::from_str("2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7")
+            .expect("valid address")
+            .assume_checked();
+        let pj_uri = ReceiverBuilder::new(address, "https://PJ.EXAMPLE.COM", ohttp_keys)
+            .expect("constructor on test vector should not fail")
+            .build()
+            .save(&InMemoryPersister::default())
+            .expect("receiver should succeed")
+            .pj_uri();
+        let persister = InMemoryPersister::default();
+        let sender = SenderBuilder::new(PARSED_ORIGINAL_PSBT.clone(), pj_uri)
+            .build_recommended(FeeRate::BROADCAST_MIN)
+            .expect("build on test vector should succeed")
+            .save(&persister)
+            .expect("sender should succeed");
+        let relays: Vec<Url> =
+            ["https://relay.example.com", "https://a.example", "https://b.example"]
+                .iter()
+                .map(|r| Url::parse(r).expect("valid URL"))
+                .collect();
+
+        let ordered = sender.relays(&relays);
+        assert_eq!(ordered.len(), 2);
+        assert!(!ordered.contains(&relays[0]));
+        let (SendSession::WithReplyKey(resumed), _) =
+            replay_event_log(&persister).expect("replay should succeed")
+        else {
+            panic!("the session should resume where it was");
+        };
+        assert_eq!(resumed.relays(&relays), ordered);
+    }
+
     #[test]
     #[allow(deprecated)]
     fn test_v2_sender_builder() {
@@ -1106,8 +1174,11 @@ mod test {
     ) -> Result<(Sender<WithReplyKey>, HpkeKeyPair, crate::pq::MlKemSecretKey), BoxError> {
         let receiver = HpkeKeyPair::gen_keypair();
         let mlkem_key = crate::pq::MlKemSecretKey::generate();
-        let keys =
-            PqKeys { receiver_key: receiver.1.clone(), ek: mlkem_key.encapsulation_key().to_vec() };
+        let keys = PqKeys {
+            receiver_key: receiver.1.clone(),
+            ek: mlkem_key.encapsulation_key().to_vec(),
+            relay_secret: [3; 32],
+        };
         let expiration = Time::from_now(Duration::from_secs(60))?;
         let sender = pq_uri_builder(&receiver.1, expiration)?
             .with_pq_keys(keys)?
@@ -1180,12 +1251,40 @@ mod test {
         let keys = PqKeys {
             receiver_key: receiver_pk.clone(),
             ek: crate::pq::MlKemSecretKey::generate().encapsulation_key().to_vec(),
+            relay_secret: [3; 32],
         };
         let new = || SenderPq::new(keys.clone(), b"body".to_vec(), &reply_pk, &receiver_pk);
         let (first, second) = (new()?, new()?);
         assert_ne!(first.encapsulation_seed, [0; 32]);
         assert_ne!(first.encapsulation_seed, second.encapsulation_seed);
         assert_ne!(first.reply_secret, second.reply_secret);
+        Ok(())
+    }
+
+    /// A post-quantum session stored without a relay secret, as before key fetches had one,
+    /// still loads and orders its relays by its reply key.
+    #[test]
+    fn pq_session_without_relay_secret_orders_by_reply_key() -> Result<(), BoxError> {
+        let (sender, _, _) = pq_sender(&InMemoryPersister::default())?;
+        let mut stored = serde_json::to_value(&sender.session_context)?;
+        let relay_secret = stored["pq"]
+            .as_object_mut()
+            .expect("the session is post-quantum")
+            .remove("relay_secret");
+        assert!(relay_secret.is_some());
+        let session_context: SessionContext = serde_json::from_value(stored)?;
+        let reply_key = session_context.reply_key.to_bytes();
+        let loaded = Sender { state: WithReplyKey, session_context };
+
+        let relays: Vec<Url> = (0..16)
+            .map(|i| Url::parse(&format!("https://relay{i}.example")).expect("valid URL"))
+            .collect();
+        let directory = loaded.session_context.pj_param.directory();
+        assert_eq!(
+            loaded.relays(&relays),
+            crate::relay::relay_order(directory, &relays, &reply_key)
+        );
+        assert_ne!(loaded.relays(&relays), sender.relays(&relays));
         Ok(())
     }
 
@@ -1238,8 +1337,11 @@ mod test {
     /// Keys checked against one URI can't be used for another.
     #[test]
     fn pq_keys_of_another_uri_are_refused() -> Result<(), BoxError> {
-        let keys =
-            PqKeys { receiver_key: HpkeKeyPair::gen_keypair().1, ek: vec![0; crate::pq::EK_BYTES] };
+        let keys = PqKeys {
+            receiver_key: HpkeKeyPair::gen_keypair().1,
+            ek: vec![0; crate::pq::EK_BYTES],
+            relay_secret: [3; 32],
+        };
         let expiration = Time::from_now(Duration::from_secs(60))?;
         let error = pq_uri_builder(&HpkeKeyPair::gen_keypair().1, expiration)?
             .with_pq_keys(keys)
@@ -1293,6 +1395,7 @@ mod test {
             ek: vec![0; crate::pq::EK_BYTES],
             encapsulation_seed: seed,
             reply_secret: crate::pq::ReplySecret::from_bytes([0xa5; 32]),
+            relay_secret: Some(seed),
         };
         for debug in [format!("{keys:?}"), format!("{keys:#?}")].map(compact) {
             assert!(debug.starts_with("SenderPq"), "{debug}");

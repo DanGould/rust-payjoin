@@ -101,6 +101,15 @@ struct ReceiverPq {
 }
 
 impl SessionContext {
+    /// The relays in `relays` independent of the session's directory, in the session's order.
+    fn relays(&self, relays: &[Url]) -> Vec<Url> {
+        crate::relay::relay_order(
+            &self.directory,
+            relays,
+            &self.receiver_key.secret_key().to_bytes(),
+        )
+    }
+
     fn full_relay_url(&self, ohttp_relay: impl IntoUrl) -> Result<Url, crate::into_url::Error> {
         let relay_base = ohttp_relay.into_url()?;
 
@@ -630,6 +639,18 @@ impl<State> core::ops::DerefMut for Receiver<State> {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.state }
 }
 
+impl<State> Receiver<State> {
+    /// The relays in `relays` to send this session's requests through, in
+    /// the order to try them: send each request through the first one that
+    /// works.
+    ///
+    /// Relays not [`is_independent`](crate::relay::is_independent) of the
+    /// session's directory are left out. The order comes from the session's
+    /// secret key, so it is the same for every request and after a resume,
+    /// and differs between sessions. See [`crate::relay`] for why.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> { self.session_context.relays(relays) }
+}
+
 /// The fallback transaction for cancelled or failed receiver session.
 ///
 /// See [`Receiver<PendingFallback>`] for further documentation.
@@ -974,6 +995,13 @@ impl std::fmt::Debug for PqKeyPostStep {
 }
 
 impl PqReceiverBuilder {
+    /// The relays in `relays` to send the key message through, in the order to try them.
+    ///
+    /// This is the order [`Receiver::relays`] gives the session that
+    /// [`PqReceiverBuilder::process_key_response`] returns, so storing the key message shows the
+    /// client's IP address to no relay the session would not use anyway.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> { self.session_context.relays(relays) }
+
     /// Construct an OHTTP encapsulated POST request that stores the key message at the directory.
     ///
     /// The key message is the same every time, so posting it again is harmless.
@@ -3724,6 +3752,32 @@ pub mod test {
         Ok(())
     }
 
+    /// A resumed session keeps its order of relays.
+    #[test]
+    fn relays_follow_the_session_across_a_resume() {
+        let relays: Vec<Url> = (0..8)
+            .map(|i| Url::parse(&format!("https://relay{i}.example")).expect("valid URL"))
+            .collect();
+        let persister = InMemoryPersister::default();
+        let receiver = ReceiverBuilder::new(
+            SHARED_CONTEXT.address.clone(),
+            SHARED_CONTEXT.directory.as_str(),
+            SHARED_CONTEXT.ohttp_keys.clone(),
+        )
+        .expect("constructor on test vector should not fail")
+        .build()
+        .save(&persister)
+        .expect("Persister shouldn't fail");
+        let (ReceiveSession::Initialized(resumed), _) =
+            replay_event_log(&persister).expect("replay should succeed")
+        else {
+            panic!("the session should resume where it was");
+        };
+        let ordered = receiver.relays(&relays);
+        assert_eq!(ordered.len(), relays.len());
+        assert_eq!(resumed.relays(&relays), ordered);
+    }
+
     #[test]
     fn default_max_fee_rate() {
         let persister = InMemoryPersister::default();
@@ -3991,6 +4045,29 @@ pub mod test {
         assert_eq!(receiver.session_context.max_fee_rate, max_fee_rate);
         assert_eq!(receiver.session_context.expiration, expiration);
         assert!(receiver.session_context.pq.is_some());
+        Ok(())
+    }
+
+    /// Storing the key message goes through the relays in the order of the session it starts.
+    #[test]
+    fn key_message_follows_the_session_order_of_relays() -> Result<(), BoxError> {
+        use crate::ohttp::test::answer_classic;
+
+        let relays: Vec<Url> = (0..16)
+            .map(|i| Url::parse(&format!("https://relay{i}.example")).expect("valid URL"))
+            .collect();
+        let (gateway, builder) = pq_builder();
+        let ordered = builder.relays(&relays);
+        assert_eq!(ordered.len(), relays.len());
+        assert_ne!(pq_builder().1.relays(&relays), ordered);
+
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_classic(&gateway, &request.body, 200, &[]);
+        let receiver = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Stored(initialized) => initialized.save(&InMemoryPersister::default())?,
+            PqKeyPostStep::Retry(_, e) => panic!("the key message was stored: {e}"),
+        };
+        assert_eq!(receiver.relays(&relays), ordered);
         Ok(())
     }
 

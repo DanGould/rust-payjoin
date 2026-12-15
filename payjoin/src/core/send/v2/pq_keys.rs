@@ -2,7 +2,7 @@ use super::error::{InternalCreateRequestError, InternalDecapsulationError};
 use super::{full_relay_url, CreateRequestError, DecapsulationError};
 use crate::ohttp::{ohttp_encapsulate, process_get_res, OhttpResponse};
 use crate::uri::v2::PjParam;
-use crate::{HpkePublicKey, IntoUrl, Request};
+use crate::{HpkePublicKey, IntoUrl, Request, Url};
 
 /// The receiver's post-quantum keys, checked against the receiver key of the URI they were
 /// fetched for.
@@ -10,12 +10,14 @@ use crate::{HpkePublicKey, IntoUrl, Request};
 /// Returned by [`PqKeyFetch::process_response`]. Pass them to
 /// [`SenderBuilder::with_pq_keys`](super::SenderBuilder::with_pq_keys) to build a session that
 /// uses BIP 77's post-quantum layer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PqKeys {
     /// The receiver key the keys were checked against.
     pub(super) receiver_key: HpkePublicKey,
     /// The receiver's ML-KEM-768 encapsulation key.
     pub(super) ek: Vec<u8>,
+    /// What the fetch ordered its relays by, for the session to order its relays by too.
+    pub(super) relay_secret: [u8; 32],
 }
 
 /// Fetches the receiver's key message for a URI that offers BIP 77's post-quantum layer, before
@@ -31,9 +33,28 @@ pub struct PqKeys {
 /// Nothing of the fetch is persisted, so an interrupted fetch starts again. The fetch needs no
 /// PSBT. Finish it before funding the Original PSBT, so that a fetch that fails leaves no coins
 /// reserved.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PqKeyFetch {
     pj_param: PjParam,
+    /// Orders the relays of this fetch and of the session built with its keys.
+    relay_secret: [u8; 32],
+}
+
+/// Leaves out the relay secret, which tells whoever reads it the session's order of relays.
+impl std::fmt::Debug for PqKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqKeys")
+            .field("receiver_key", &self.receiver_key)
+            .field("ek", &self.ek)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Leaves out the relay secret, as [`PqKeys`] does.
+impl std::fmt::Debug for PqKeyFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqKeyFetch").field("pj_param", &self.pj_param).finish_non_exhaustive()
+    }
 }
 
 /// The outcome of [`PqKeyFetch::process_response`].
@@ -55,7 +76,28 @@ impl PqKeyFetch {
     /// Prepare to fetch the keys the URI commits to. Returns `None` if the URI doesn't offer the
     /// post-quantum layer.
     pub fn new(pj_param: &PjParam) -> Option<PqKeyFetch> {
-        pj_param.pq().then(|| PqKeyFetch { pj_param: pj_param.clone() })
+        use hpke::rand_core::RngCore;
+
+        pj_param.pq().then(|| {
+            let mut relay_secret = [0; 32];
+            hpke::rand_core::OsRng.fill_bytes(&mut relay_secret);
+            PqKeyFetch { pj_param: pj_param.clone(), relay_secret }
+        })
+    }
+
+    /// The relays in `relays` to send the fetch through, in the order to try them: send each
+    /// request through the first one that works.
+    ///
+    /// Relays not [`is_independent`](crate::relay::is_independent) of the receiver's directory
+    /// are left out. A session built with the [`PqKeys`] this fetch returns gets the same order
+    /// from [`Sender::relays`](super::Sender::relays), so the fetch shows the client's IP address
+    /// to no relay the session would not use anyway. The order differs between fetches. See
+    /// [`crate::relay`] for why.
+    ///
+    /// A classic session built after [`PqKeyFetchStep::UnsupportedSuite`] takes no keys from the
+    /// fetch, so it has an order of its own.
+    pub fn relays(&self, relays: &[Url]) -> Vec<Url> {
+        crate::relay::relay_order(self.pj_param.directory(), relays, &self.relay_secret)
     }
 
     /// Construct an OHTTP encapsulated request for the receiver's key message.
@@ -110,6 +152,7 @@ impl PqKeyFetch {
             Some(ek) => PqKeyFetchStep::Ready(PqKeys {
                 receiver_key: receiver_key.clone(),
                 ek: ek.to_vec(),
+                relay_secret: self.relay_secret,
             }),
             None => PqKeyFetchStep::UnsupportedSuite,
         })
@@ -220,6 +263,52 @@ pub(super) mod test {
             }
             step => panic!("expected Ready, got {step:?}"),
         }
+        Ok(())
+    }
+
+    /// The session built with a fetch's keys keeps the fetch's order of relays, also after a
+    /// resume, and another fetch for the same URI gets its own order.
+    #[test]
+    fn session_keeps_the_relay_order_of_its_key_fetch() -> Result<(), BoxError> {
+        use payjoin_test_utils::PARSED_ORIGINAL_PSBT;
+
+        use crate::persist::InMemoryPersister;
+        use crate::send::v2::{replay_event_log, SendSession, SenderBuilder};
+
+        let relays: Vec<Url> = (0..16)
+            .map(|i| Url::parse(&format!("https://relay{i}.example")).expect("valid URL"))
+            .collect();
+        let offer = offer()?;
+        let fetch = key_fetch(&offer);
+        let ordered = fetch.relays(&relays);
+        assert_eq!(ordered.len(), relays.len());
+        assert_ne!(key_fetch(&offer).relays(&relays), ordered);
+        let secret = bitcoin::hex::DisplayHex::to_lower_hex_string(&fetch.relay_secret[..]);
+        assert!(!format!("{fetch:?}").contains(&secret));
+
+        let PqKeyFetchStep::Ready(keys) =
+            fetch_key_message(&offer, &fetch, 200, &offer.key_message)??
+        else {
+            panic!("the key message matches the URI");
+        };
+        assert!(!format!("{keys:?}").contains(&secret));
+        let address =
+            "2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7".parse::<bitcoin::Address<_>>()?.assume_checked();
+        let persister = InMemoryPersister::default();
+        let sender = SenderBuilder::from_parts(
+            PARSED_ORIGINAL_PSBT.clone(),
+            &offer.pj_param,
+            &address,
+            None,
+        )
+        .with_pq_keys(keys)?
+        .build_recommended(bitcoin::FeeRate::BROADCAST_MIN)?
+        .save(&persister)?;
+        assert_eq!(sender.relays(&relays), ordered);
+        let (SendSession::WithReplyKey(resumed), _) = replay_event_log(&persister)? else {
+            panic!("the session should resume where it was");
+        };
+        assert_eq!(resumed.relays(&relays), ordered);
         Ok(())
     }
 
