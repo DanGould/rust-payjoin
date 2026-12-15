@@ -29,17 +29,209 @@
 //! session's to handle. A directory holds a poll on an empty mailbox open
 //! for up to 30 seconds, so a timeout must be longer than that, such as
 //! [`RELAY_TIMEOUT`].
+//!
+//! Each session state that sends a request can also do all of this itself
+//! over the client's HTTP client, a [`RelayHttp`]: `poll_via_relays` or
+//! `post_via_relays` builds a fresh request for each relay in the session's
+//! order, sends it with [`RELAY_TIMEOUT`] and [`MAX_RESPONSE_BYTES`], fails
+//! over on a relay fault, and returns the transition for the directory's
+//! answer. Every client then uses the same relays in the same order with the
+//! same limits, so its retries don't tell relays which software it runs.
+
+use core::fmt;
+use core::future::Future;
+use core::time::Duration;
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 
-use crate::Url;
+use crate::{OhttpResponse, Request, Url};
 
 /// How long a request through a relay may take, from connecting until the
 /// whole response has arrived, before the relay counts as failed.
 ///
 /// BIP 77 says a directory should hold a poll on an empty mailbox open for
 /// 30 seconds, so this leaves room for that and for the relay's latency.
-pub const RELAY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
+pub const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest body a relay may answer with before it counts as failed.
+///
+/// This is the size of the directory's response to a post-quantum nested
+/// request, which is longer than the response to a classic one. A body of
+/// any other length than the one a request expects fails OHTTP
+/// decapsulation, so this only bounds what an HTTP client reads.
+pub const MAX_RESPONSE_BYTES: usize = crate::directory::PQ_ENCAPSULATED_RESPONSE_BYTES;
+
+/// The client's HTTP client, through which a session sends its requests to
+/// OHTTP relays.
+///
+/// The session chooses the relay, the body, the timeout and the size limit,
+/// so the client only carries out one HTTP POST. To look the same as every
+/// other client, it should send only the `Content-Type` header it is given,
+/// `Accept: */*`, `Host` and `Content-Length`: no `User-Agent`, cookies,
+/// `Accept-Encoding` or other headers of its own. It must not follow a
+/// redirect, which would send the request on to a server the session did not
+/// choose: a redirect is a [`RelayHttpError::Status`].
+pub trait RelayHttp {
+    /// POST `body` to `url` with the `Content-Type` header `content_type`
+    /// and return the body of a successful response.
+    ///
+    /// Give up with [`RelayHttpError::Timeout`] when the whole exchange,
+    /// from connecting until the last byte of the response, takes longer
+    /// than `timeout`, and with [`RelayHttpError::Oversize`] as soon as the
+    /// response is longer than `max_bytes`, without reading the rest.
+    fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<u8>, RelayHttpError>> + Send;
+
+    /// Called after each attempt through `relay` with the fault that made the
+    /// session move on, or `None` when the relay delivered the directory's
+    /// answer. Does nothing unless the client wants to keep relay statistics.
+    fn record(&self, relay: &Url, fault: Option<&RelayFault>) { let _ = (relay, fault); }
+}
+
+/// Why an HTTP POST through a relay failed.
+#[derive(Debug)]
+pub enum RelayHttpError {
+    /// The exchange took longer than the timeout it was given.
+    Timeout,
+    /// The connection could not be made or broke off.
+    Transport(Box<dyn std::error::Error + Send + Sync>),
+    /// The response was longer than the limit it was given.
+    Oversize,
+    /// The relay answered with this non-success HTTP status.
+    Status(u16),
+}
+
+impl fmt::Display for RelayHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => write!(f, "the relay timed out"),
+            Self::Transport(e) => write!(f, "the request through the relay failed: {e}"),
+            Self::Oversize => write!(f, "the relay's response is too long"),
+            Self::Status(status) => write!(f, "the relay answered with HTTP status {status}"),
+        }
+    }
+}
+
+impl std::error::Error for RelayHttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// Why a session moved on from a relay to the next one.
+#[derive(Debug)]
+pub enum RelayFault {
+    /// The HTTP request through the relay failed.
+    Http(RelayHttpError),
+    /// The relay's response failed OHTTP decapsulation, so it did not come
+    /// from the directory.
+    Undecapsulated(String),
+}
+
+impl fmt::Display for RelayFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(e) => e.fmt(f),
+            Self::Undecapsulated(e) =>
+                write!(f, "the relay's response is not the directory's: {e}"),
+        }
+    }
+}
+
+/// Why a session's request got no answer from the directory.
+///
+/// `E` is the error of the state's method that builds a request.
+#[derive(Debug)]
+pub enum RelayError<E> {
+    /// Building the request failed, as when the session has expired.
+    Request(E),
+    /// None of the configured relays is independent of the directory.
+    NoRelay,
+    /// Every relay failed, for the reasons given in the order they were
+    /// tried. The session can try again later.
+    AllFailed(Vec<(Url, RelayFault)>),
+}
+
+impl<E: fmt::Display> fmt::Display for RelayError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(e) => write!(f, "failed to build the request: {e}"),
+            Self::NoRelay => write!(f, "no OHTTP relay is independent of the directory"),
+            Self::AllFailed(failures) => {
+                write!(f, "every OHTTP relay failed")?;
+                for (relay, fault) in failures {
+                    write!(f, "; {relay}: {fault}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for RelayError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Request(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Send a request through each relay in `relays` in turn until the
+/// directory answers.
+///
+/// `build` makes a fresh request for a relay, since a request sent once must
+/// not be sent again. `process` hands the response to the session and
+/// returns its transition, along with the error if the response failed OHTTP
+/// decapsulation and so could have come from the relay.
+pub(crate) async fn exchange<T, E>(
+    relays: Vec<Url>,
+    http: &impl RelayHttp,
+    build: impl Fn(&Url) -> Result<(Request, OhttpResponse), E>,
+    process: impl Fn(&[u8], OhttpResponse) -> (T, Option<String>),
+) -> Result<T, RelayError<E>> {
+    let mut failures = Vec::new();
+    for relay in relays {
+        let (request, context) = build(&relay).map_err(RelayError::Request)?;
+        let fault = match http
+            .post(
+                &request.url,
+                request.content_type,
+                request.body,
+                RELAY_TIMEOUT,
+                MAX_RESPONSE_BYTES,
+            )
+            .await
+        {
+            Err(e) => RelayFault::Http(e),
+            Ok(body) if body.len() > MAX_RESPONSE_BYTES =>
+                RelayFault::Http(RelayHttpError::Oversize),
+            Ok(body) => match process(&body, context) {
+                (transition, None) => {
+                    http.record(&relay, None);
+                    return Ok(transition);
+                }
+                (_, Some(e)) => RelayFault::Undecapsulated(e),
+            },
+        };
+        http.record(&relay, Some(&fault));
+        failures.push((relay, fault));
+    }
+    if failures.is_empty() {
+        Err(RelayError::NoRelay)
+    } else {
+        Err(RelayError::AllFailed(failures))
+    }
+}
 
 /// The relays in `relays` that may carry requests to `directory`, in the
 /// order a session holding `secret` tries them.
@@ -283,5 +475,87 @@ mod tests {
             &url("https://relay.example..com"),
             &url("https://pj.example.com")
         ));
+    }
+}
+
+/// A scripted [`RelayHttp`] for tests that answers each relay as told and
+/// records what the session asked of it.
+#[cfg(test)]
+pub(crate) mod test_http {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// How a relay answers.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Answer {
+        Timeout,
+        Status(u16),
+        /// A body exactly as long as the limit that is not an OHTTP response.
+        Garbage,
+        /// A body longer than [`MAX_RESPONSE_BYTES`], whatever the limit.
+        TooLong,
+        /// The directory's answer with this status, through the gateway.
+        Directory(u16),
+    }
+
+    /// One `post` call: the URL, its timeout and its size limit.
+    pub(crate) type Call = (String, Duration, usize);
+
+    pub(crate) struct ScriptedHttp {
+        answers: Vec<(Url, Answer)>,
+        pub(crate) calls: Mutex<Vec<Call>>,
+        /// Each `record` call, with the fault shown as text.
+        pub(crate) records: Mutex<Vec<(Url, Option<String>)>>,
+    }
+
+    impl ScriptedHttp {
+        pub(crate) fn new(answers: impl IntoIterator<Item = (Url, Answer)>) -> Self {
+            Self {
+                answers: answers.into_iter().collect(),
+                calls: Mutex::default(),
+                records: Mutex::default(),
+            }
+        }
+
+        /// The relays that were called, in order.
+        pub(crate) fn called(&self) -> Vec<Url> {
+            let calls = self.calls.lock().expect("lock");
+            calls
+                .iter()
+                .map(|(url, ..)| self.relay_of(url).expect("every call goes to a known relay").0)
+                .collect()
+        }
+
+        fn relay_of(&self, url: &str) -> Option<(Url, Answer)> {
+            self.answers.iter().find(|(relay, _)| url.starts_with(relay.as_str())).cloned()
+        }
+    }
+
+    impl RelayHttp for ScriptedHttp {
+        async fn post(
+            &self,
+            url: &str,
+            content_type: &str,
+            body: Vec<u8>,
+            timeout: Duration,
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, RelayHttpError> {
+            assert_eq!(content_type, "message/ohttp-req");
+            self.calls.lock().expect("lock").push((url.to_string(), timeout, max_bytes));
+            let (_, answer) = self.relay_of(url).expect("only known relays are called");
+            match answer {
+                Answer::Timeout => Err(RelayHttpError::Timeout),
+                Answer::Status(status) => Err(RelayHttpError::Status(status)),
+                Answer::Garbage => Ok(vec![0; MAX_RESPONSE_BYTES]),
+                Answer::TooLong => Ok(vec![0; MAX_RESPONSE_BYTES + 1]),
+                Answer::Directory(status) =>
+                    Ok(payjoin_test_utils::ohttp_gateway_status_response(&body, status)),
+            }
+        }
+
+        fn record(&self, relay: &Url, fault: Option<&RelayFault>) {
+            self.records.lock().expect("lock").push((relay.clone(), fault.map(|f| f.to_string())));
+        }
     }
 }

@@ -42,6 +42,7 @@ use crate::persist::{
     MaybeFatalTransition, MaybeSuccessTransitionWithNoResults, NextStateTransition,
     TerminalTransition,
 };
+use crate::relay::{RelayError, RelayHttp};
 use crate::uri::v2::PjParam;
 use crate::{HpkeKeyPair, IntoUrl, PjUri, Request};
 
@@ -299,6 +300,89 @@ impl<State> Sender<State> {
             relays,
             &context.reply_key.to_bytes(),
         )
+    }
+}
+
+impl Sender<WithReplyKey> {
+    /// Post the Original PSBT to the receiver's mailbox through an OHTTP
+    /// relay.
+    ///
+    /// The request goes through the first of the session's
+    /// [`relays`](Sender::relays) among `relays` that delivers the
+    /// directory's answer, with a fresh request for each relay, over `http`
+    /// with [`RELAY_TIMEOUT`](crate::relay::RELAY_TIMEOUT) and
+    /// [`MAX_RESPONSE_BYTES`](crate::relay::MAX_RESPONSE_BYTES). Returns the
+    /// transition [`Self::process_response`] returns for that answer, or an
+    /// error if no relay delivered one. See [`crate::relay`].
+    pub async fn post_via_relays(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> Result<
+        MaybeFatalTransition<
+            SessionEvent,
+            Sender<PollingForProposal>,
+            DecapsulationError,
+            (),
+            Self,
+        >,
+        RelayError<CreateRequestError>,
+    > {
+        crate::relay::exchange(
+            self.relays(relays),
+            http,
+            |relay| self.create_v2_post_request(relay.as_str()),
+            |body, context| {
+                let transition = self.clone().process_response(body, context);
+                let undecapsulated = transition
+                    .transient_error()
+                    .filter(|e| e.is_ohttp_decapsulation_failure())
+                    .map(ToString::to_string);
+                (transition, undecapsulated)
+            },
+        )
+        .await
+    }
+}
+
+impl Sender<PollingForProposal> {
+    /// Poll the receiver's reply mailbox for the Payjoin proposal through an
+    /// OHTTP relay.
+    ///
+    /// The request goes through the first of the session's
+    /// [`relays`](Sender::relays) among `relays` that delivers the
+    /// directory's answer, with a fresh request for each relay, over `http`
+    /// with [`RELAY_TIMEOUT`](crate::relay::RELAY_TIMEOUT) and
+    /// [`MAX_RESPONSE_BYTES`](crate::relay::MAX_RESPONSE_BYTES). Returns the
+    /// transition [`Self::process_response`] returns for that answer, or an
+    /// error if no relay delivered one. See [`crate::relay`].
+    pub async fn poll_via_relays(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> Result<
+        MaybeSuccessTransitionWithNoResults<
+            SessionEvent,
+            Psbt,
+            Sender<PollingForProposal>,
+            ResponseError,
+        >,
+        RelayError<CreateRequestError>,
+    > {
+        crate::relay::exchange(
+            self.relays(relays),
+            http,
+            |relay| self.create_poll_request(relay.as_str()),
+            |body, context| {
+                let transition = self.clone().process_response(body, context);
+                let undecapsulated = transition
+                    .transient_error()
+                    .filter(|e| e.is_ohttp_decapsulation_failure())
+                    .map(ToString::to_string);
+                (transition, undecapsulated)
+            },
+        )
+        .await
     }
 }
 
@@ -707,7 +791,7 @@ mod test {
     };
 
     use super::*;
-    use crate::persist::InMemoryPersister;
+    use crate::persist::{InMemoryPersister, OptionalTransitionOutcome};
     use crate::receive::v2::ReceiverBuilder;
     use crate::time::Time;
     use crate::OhttpKeys;
@@ -789,6 +873,32 @@ mod test {
             polling.create_poll_request(relay).map(|_| ()).expect_err(relay);
         }
         assert!(polling.create_poll_request("http://localhost:4321").is_ok());
+        Ok(())
+    }
+
+    /// Both of the sender's requests fail over from a relay whose response
+    /// is not the directory's to one that delivers the directory's answer.
+    #[tokio::test]
+    async fn sender_requests_fail_over_to_the_directory_answer() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        let expiration =
+            Time::from_now(Duration::from_secs(60)).expect("expiration should be valid");
+        let sender = create_sender_context(expiration)?;
+        let configured: Vec<Url> = (0..2)
+            .map(|i| Url::parse(&format!("https://relay{i}.example.org")).expect("valid URL"))
+            .collect();
+        let order = sender.relays(&configured);
+        let answers = [Answer::Garbage, Answer::Directory(200)];
+        let http = ScriptedHttp::new(order.iter().cloned().zip(answers));
+        let persister = InMemoryPersister::default();
+        let polling = sender.post_via_relays(&configured, &http).await?.save(&persister)?;
+        assert_eq!(http.called(), order);
+
+        let answers = [Answer::Garbage, Answer::Directory(202)];
+        let http = ScriptedHttp::new(order.iter().cloned().zip(answers));
+        let outcome = polling.poll_via_relays(&configured, &http).await?.save(&persister)?;
+        assert!(matches!(outcome, OptionalTransitionOutcome::Stasis(_)));
+        assert_eq!(http.called(), order);
         Ok(())
     }
 

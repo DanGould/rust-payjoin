@@ -94,6 +94,15 @@ where
     Err: std::error::Error,
     CurrentState: fmt::Debug,
 {
+    /// The error of a transient rejection, if this is one.
+    #[cfg(feature = "v2")]
+    pub(crate) fn transient_error(&self) -> Option<&Err> {
+        match &self.0 {
+            Err(Rejection::Transient(RejectTransient(error, _))) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fatal(event: Event, error: Err) -> Self {
         MaybeSuccessTransitionWithNoResults(Err(Rejection::fatal(event, error)))
     }
@@ -192,6 +201,15 @@ where
     Err: std::error::Error,
     CurrentState: fmt::Debug,
 {
+    /// The error of a transient rejection, if this is one.
+    #[cfg(feature = "v2")]
+    pub(crate) fn transient_error(&self) -> Option<&Err> {
+        match &self.0 {
+            Err(Rejection::Transient(RejectTransient(error, _))) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fatal(event: Event, error: Err) -> Self {
         MaybeFatalTransitionWithNoResults(Err(Rejection::fatal(event, error)))
     }
@@ -284,6 +302,15 @@ where
     ErrorState: fmt::Debug,
     CurrentState: fmt::Debug,
 {
+    /// The error of a transient rejection, if this is one.
+    #[cfg(feature = "v2")]
+    pub(crate) fn transient_error(&self) -> Option<&Err> {
+        match &self.0 {
+            Err(Rejection::Transient(RejectTransient(error, _))) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fatal(event: Event, error: Err) -> Self {
         MaybeFatalTransition(Err(Rejection::fatal(event, error)))
     }
@@ -505,6 +532,15 @@ where
     NextState: fmt::Debug,
     CurrentState: fmt::Debug,
 {
+    /// The error of a transient rejection, if this is one.
+    #[cfg(feature = "v2")]
+    pub(crate) fn transient_error(&self) -> Option<&Err> {
+        match &self.0 {
+            MaybeTerminalSuccessOutcome::Transient(error, _) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(crate) fn advance(event: Event, next_state: NextState) -> Self {
         Self(MaybeTerminalSuccessOutcome::Advance(AcceptNextState(event, next_state)))
     }

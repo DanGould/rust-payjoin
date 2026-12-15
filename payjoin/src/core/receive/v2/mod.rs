@@ -64,6 +64,7 @@ use crate::receive::{
     mark_checklist, parse_payload, ChecklistItem, InputOwnership, InputPair, InputSeenBefore,
     MarkedChecklistItem, OriginalPayload, OutputOwnership, PsbtContext,
 };
+use crate::relay::{RelayError, RelayHttp};
 use crate::time::Time;
 use crate::uri::ShortId;
 use crate::{ImplementationError, IntoUrl, IntoUrlError, Request, Version};
@@ -621,6 +622,129 @@ impl<State> Receiver<State> {
             relays,
             &context.receiver_key.secret_key().to_bytes(),
         )
+    }
+}
+
+impl Receiver<Initialized> {
+    /// Poll the directory for the sender's Original PSBT through an OHTTP
+    /// relay.
+    ///
+    /// The request goes through the first of the session's
+    /// [`relays`](Self::relays) among `relays` that delivers the directory's
+    /// answer, with a fresh request for each relay, over `http` with
+    /// [`RELAY_TIMEOUT`](crate::relay::RELAY_TIMEOUT) and
+    /// [`MAX_RESPONSE_BYTES`](crate::relay::MAX_RESPONSE_BYTES). Returns the
+    /// transition [`Self::process_response`] returns for that answer, or an error
+    /// if no relay delivered one. See [`crate::relay`].
+    pub async fn poll_via_relays(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> Result<
+        MaybeFatalTransitionWithNoResults<
+            SessionEvent,
+            Receiver<UncheckedOriginalPayload>,
+            Receiver<Initialized>,
+            ProtocolError,
+        >,
+        RelayError<CreateRequestError>,
+    > {
+        crate::relay::exchange(
+            self.relays(relays),
+            http,
+            |relay| self.create_poll_request(relay.as_str()),
+            |body, context| {
+                let transition = self.clone().process_response(body, context);
+                let undecapsulated = transition
+                    .transient_error()
+                    .filter(|e| e.is_ohttp_decapsulation_failure())
+                    .map(ToString::to_string);
+                (transition, undecapsulated)
+            },
+        )
+        .await
+    }
+}
+
+impl Receiver<PayjoinProposal> {
+    /// Post the Payjoin proposal to the directory through an OHTTP relay.
+    ///
+    /// The request goes through the first of the session's
+    /// [`relays`](Self::relays) among `relays` that delivers the directory's
+    /// answer, with a fresh request for each relay, over `http` with
+    /// [`RELAY_TIMEOUT`](crate::relay::RELAY_TIMEOUT) and
+    /// [`MAX_RESPONSE_BYTES`](crate::relay::MAX_RESPONSE_BYTES). Returns the
+    /// transition [`Self::process_response`] returns for that answer, or an error
+    /// if no relay delivered one. See [`crate::relay`].
+    pub async fn post_via_relays(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> Result<
+        MaybeFatalTransition<
+            SessionEvent,
+            Receiver<Monitor>,
+            ProtocolError,
+            Receiver<PendingFallback>,
+            Self,
+        >,
+        RelayError<CreateRequestError>,
+    > {
+        crate::relay::exchange(
+            self.relays(relays),
+            http,
+            |relay| self.create_post_request(relay.as_str()),
+            |body, context| {
+                let transition = self.clone().process_response(body, context);
+                let undecapsulated = transition
+                    .transient_error()
+                    .filter(|e| e.is_ohttp_decapsulation_failure())
+                    .map(ToString::to_string);
+                (transition, undecapsulated)
+            },
+        )
+        .await
+    }
+}
+
+impl Receiver<HasReplyableError> {
+    /// Post the replyable error to the directory for the sender through an
+    /// OHTTP relay.
+    ///
+    /// The request goes through the first of the session's
+    /// [`relays`](Self::relays) among `relays` that delivers the directory's
+    /// answer, with a fresh request for each relay, over `http` with
+    /// [`RELAY_TIMEOUT`](crate::relay::RELAY_TIMEOUT) and
+    /// [`MAX_RESPONSE_BYTES`](crate::relay::MAX_RESPONSE_BYTES). Returns the
+    /// transition [`Self::process_error_response`] returns for that answer, or an error
+    /// if no relay delivered one. See [`crate::relay`].
+    pub async fn post_error_via_relays(
+        &self,
+        relays: &[Url],
+        http: &impl RelayHttp,
+    ) -> Result<
+        MaybeTerminalSuccessTransition<
+            SessionEvent,
+            Receiver<PendingFallback>,
+            ProtocolError,
+            Self,
+        >,
+        RelayError<CreateRequestError>,
+    > {
+        crate::relay::exchange(
+            self.relays(relays),
+            http,
+            |relay| self.create_error_request(relay.as_str()),
+            |body, context| {
+                let transition = self.clone().process_error_response(body, context);
+                let undecapsulated = transition
+                    .transient_error()
+                    .filter(|e| e.is_ohttp_decapsulation_failure())
+                    .map(ToString::to_string);
+                (transition, undecapsulated)
+            },
+        )
+        .await
     }
 }
 
@@ -3471,6 +3595,157 @@ pub mod test {
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(!api_error.is_ohttp_decapsulation_failure());
         assert_events(&persister, &[], false);
+        Ok(())
+    }
+
+    /// Relays run independently of the test directory, `EXAMPLE_URL`.
+    fn relays(count: usize) -> Vec<Url> {
+        (0..count)
+            .map(|i| Url::parse(&format!("https://relay{i}.example.org")).expect("valid URL"))
+            .collect()
+    }
+
+    /// A relay that times out, answers with an error status, sends too much
+    /// or sends something other than an OHTTP response is skipped, in the
+    /// session's order whatever order the relays are configured in, with the
+    /// library's timeout and size limit, until the directory answers.
+    #[tokio::test]
+    async fn relay_faults_fail_over_in_the_session_order() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        let expected_tx = mock_fallback_tx();
+        let receiver = receiver(HasReplyableError {
+            error_reply: mock_err(),
+            fallback_tx: Some(expected_tx.clone()),
+        });
+        let configured = relays(5);
+        let order = receiver.relays(&configured);
+        let answers = [
+            Answer::Timeout,
+            Answer::Status(502),
+            Answer::TooLong,
+            Answer::Garbage,
+            Answer::Directory(200),
+        ];
+        let http = ScriptedHttp::new(order.iter().cloned().zip(answers));
+        let reversed: Vec<Url> = configured.into_iter().rev().collect();
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        let pending = receiver
+            .post_error_via_relays(&reversed, &http)
+            .await?
+            .save(&persister)?
+            .expect("pending fallback should be returned");
+
+        assert_eq!(pending.fallback_tx(), &expected_tx);
+        assert_eq!(http.called(), order);
+        for (url, timeout, max_bytes) in http.calls.lock().expect("lock").iter() {
+            assert_eq!(*timeout, crate::relay::RELAY_TIMEOUT, "{url}");
+            assert_eq!(*max_bytes, crate::relay::MAX_RESPONSE_BYTES, "{url}");
+        }
+        let records = http.records.lock().expect("lock").clone();
+        let faults: Vec<_> = records.iter().map(|(_, fault)| fault.as_deref()).collect();
+        assert_eq!(
+            faults,
+            [
+                Some("the relay timed out"),
+                Some("the relay answered with HTTP status 502"),
+                Some("the relay's response is too long"),
+                faults[3],
+                None,
+            ]
+        );
+        assert!(faults[3].is_some_and(|f| f.contains("is not the directory's")), "{faults:?}");
+        assert_eq!(records.iter().map(|(relay, _)| relay.clone()).collect::<Vec<_>>(), order);
+        assert_events(&persister, &[SessionEvent::ProtocolFailed], false);
+        Ok(())
+    }
+
+    /// A response that passed decapsulation came from the directory, which
+    /// every relay reaches, so even a transient rejection stops the loop.
+    #[tokio::test]
+    async fn the_directory_answer_stops_at_the_relay_that_delivered_it() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        let receiver = receiver(Initialized {});
+        let configured = relays(3);
+        let order = receiver.relays(&configured);
+        let answers = [Answer::Directory(503), Answer::Directory(202), Answer::Directory(202)];
+        let http = ScriptedHttp::new(order.iter().cloned().zip(answers));
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        let err = receiver
+            .poll_via_relays(&configured, &http)
+            .await?
+            .save(&persister)
+            .expect_err("the directory's 503 is a rejection");
+
+        assert!(err.is_transient());
+        assert_eq!(http.called(), order[..1]);
+        assert_eq!(*http.records.lock().expect("lock"), [(order[0].clone(), None)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_payjoin_proposal_is_posted_through_the_relays() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        let psbt_context = PsbtContext {
+            original_psbt: PARSED_ORIGINAL_PSBT.clone(),
+            payjoin_psbt: PARSED_PAYJOIN_PROPOSAL.clone(),
+        };
+        let proposal = receiver(PayjoinProposal { psbt_context });
+        let configured = relays(2);
+        let order = proposal.relays(&configured);
+        let http =
+            ScriptedHttp::new(order.iter().cloned().zip([Answer::Garbage, Answer::Directory(200)]));
+        let persister = InMemoryPersister::<SessionEvent>::default();
+
+        proposal.post_via_relays(&configured, &http).await?.save(&persister)?;
+
+        assert_eq!(http.called(), order);
+        assert_events(&persister, &[SessionEvent::PostedPayjoinProposal()], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_relay_failing_hands_back_each_fault() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        use crate::relay::{RelayError, RelayFault, RelayHttpError};
+        let receiver = receiver(Initialized {});
+        let configured = relays(2);
+        let order = receiver.relays(&configured);
+        let http = ScriptedHttp::new(order.iter().cloned().zip([Answer::Timeout, Answer::Garbage]));
+
+        let err = receiver.poll_via_relays(&configured, &http).await.map(|_| ()).expect_err("");
+
+        let RelayError::AllFailed(failures) = &err else { panic!("{err}") };
+        assert_eq!(failures.iter().map(|(relay, _)| relay.clone()).collect::<Vec<_>>(), order);
+        assert!(matches!(failures[0].1, RelayFault::Http(RelayHttpError::Timeout)));
+        assert!(matches!(failures[1].1, RelayFault::Undecapsulated(_)));
+        Ok(())
+    }
+
+    /// Relays run by the directory's operator are never tried, and an expired
+    /// session builds no request.
+    #[tokio::test]
+    async fn no_request_without_an_independent_relay_or_after_expiry() -> Result<(), BoxError> {
+        use crate::relay::test_http::{Answer, ScriptedHttp};
+        use crate::relay::RelayError;
+        let directory_operator = Url::parse("https://relay.example.com")?;
+        let http = ScriptedHttp::new([(directory_operator.clone(), Answer::Directory(200))]);
+        let err = receiver(Initialized {})
+            .poll_via_relays(&[directory_operator], &http)
+            .await
+            .map(|_| ())
+            .expect_err("the only relay is the directory operator's");
+        assert!(matches!(err, RelayError::NoRelay), "{err}");
+
+        let context = SessionContext { expiration: Time::now(), ..SHARED_CONTEXT.clone() };
+        let expired = Receiver { state: Initialized {}, session_context: context };
+        let configured = relays(1);
+        let http = ScriptedHttp::new([(configured[0].clone(), Answer::Directory(200))]);
+        let err =
+            expired.poll_via_relays(&configured, &http).await.map(|_| ()).expect_err("expired");
+        assert!(matches!(&err, RelayError::Request(e) if e.is_expired()), "{err}");
+        assert!(http.called().is_empty());
         Ok(())
     }
 
