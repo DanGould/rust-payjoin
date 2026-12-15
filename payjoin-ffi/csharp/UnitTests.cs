@@ -193,12 +193,12 @@ public class PostQuantumTests
     public void RetryCarriesTheError()
     {
         var pqBuilder = NewReceiverBuilder().WithPostQuantum();
-        var request = pqBuilder.CreateKeyRequest("https://example.com");
+        var request = pqBuilder.CreateKeyRequest("https://relay.example.org");
         var step = pqBuilder.ProcessKeyResponse(new byte[1], request.ClientResponse);
         var retry = Assert.IsType<PqKeyPostStep.Retry>(step);
         Assert.True(retry.Inner.IsOhttpDecapsulationFailure());
         // The builder is still there to ask again.
-        pqBuilder.CreateKeyRequest("https://example.com");
+        pqBuilder.CreateKeyRequest("https://relay.example.org");
     }
 }
 

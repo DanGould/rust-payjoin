@@ -286,6 +286,9 @@ fn full_relay_url(
     ohttp_relay: impl IntoUrl,
 ) -> Result<Url, InternalCreateRequestError> {
     let relay_base = ohttp_relay.into_url().map_err(InternalCreateRequestError::Url)?;
+    if !crate::relay::is_independent(&relay_base, pj_param.directory()) {
+        return Err(InternalCreateRequestError::RelayNotIndependent);
+    }
 
     // Only reveal scheme and authority to the relay
     let directory_base =
@@ -885,6 +888,9 @@ mod test {
     use crate::time::Time;
     use crate::OhttpKeys;
 
+    /// A relay independent of every directory these tests use.
+    pub(super) const RELAY: &str = "https://relay.example.org";
+
     const SERIALIZED_BODY_V2: &str = "63484e696450384241484d43414141414159386e757447674a647959475857694245623435486f65396c5747626b78682f36624e694f4a6443447544414141414141442b2f2f2f2f41747956754155414141414146366b554865684a38476e536442554f4f7636756a584c72576d734a5244434867495165414141414141415871525233514a62627a30686e513849765130667074476e2b766f746e656f66544141414141414542494b6762317755414141414146366b55336b34656b47484b57524e6241317256357452356b455644564e4348415163584667415578347046636c4e56676f31575741644e3153594e583874706854414243477343527a424541694238512b41366465702b527a393276687932366c5430416a5a6e3450524c6938426639716f422f434d6b30774967502f526a3250575a3367456a556b546c6844524e415130675877544f3774396e2b563134705a366f6c6a554249514d566d7341616f4e5748564d5330324c6654536530653338384c4e697450613155515a794f6968592b464667414241425941464562324769753663344b4f35595730706677336c4770396a4d55554141413d0a763d32";
 
     fn create_sender_context(
@@ -947,6 +953,25 @@ mod test {
         Ok(())
     }
 
+    /// The sender's requests reach the directory in the receiver's URI, so a
+    /// relay of that directory's operator is refused for each of them.
+    #[test]
+    fn requests_through_a_relay_of_the_directory_operator_are_refused() -> Result<(), BoxError> {
+        let expiration =
+            Time::from_now(Duration::from_secs(60)).expect("expiration should be valid");
+        let sender = create_sender_context(expiration)?;
+        let polling =
+            Sender { state: PollingForProposal, session_context: sender.session_context.clone() };
+        // The directory is http://localhost:1234.
+        for relay in ["http://localhost:1234", "http://LOCALHOST:1234/relay"] {
+            let err = sender.create_v2_post_request(relay).map(|_| ()).expect_err(relay);
+            assert!(err.to_string().contains("operator of the directory"), "{err}");
+            polling.create_poll_request(relay).map(|_| ()).expect_err(relay);
+        }
+        assert!(polling.create_poll_request("http://localhost:4321").is_ok());
+        Ok(())
+    }
+
     #[test]
     fn test_extract_v2_fails_when_expired() -> Result<(), BoxError> {
         // Create a sender with an already expired timestamp
@@ -973,7 +998,7 @@ mod test {
         let sender =
             Sender { state: PollingForProposal, session_context: sender.session_context.clone() };
 
-        let result = sender.create_poll_request(EXAMPLE_URL);
+        let result = sender.create_poll_request(RELAY);
 
         match result {
             Ok(_) => panic!("Expected session expiration error, got success"),
@@ -998,7 +1023,7 @@ mod test {
     fn undecapsulatable_response_to_original_psbt_is_transient() -> Result<(), BoxError> {
         let expiration = Time::from_now(Duration::from_secs(60))?;
         let sender = create_sender_context(expiration)?;
-        let (_, ctx) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let (_, ctx) = sender.create_v2_post_request(RELAY)?;
         let persister = InMemoryPersister::default();
 
         let err = sender
@@ -1020,7 +1045,7 @@ mod test {
             state: PollingForProposal,
             session_context: create_sender_context(expiration)?.session_context,
         };
-        let (_, ctx) = sender.create_poll_request(EXAMPLE_URL)?;
+        let (_, ctx) = sender.create_poll_request(RELAY)?;
         let persister = InMemoryPersister::default();
 
         let err = sender
@@ -1042,7 +1067,7 @@ mod test {
             state: PollingForProposal,
             session_context: create_sender_context(expiration)?.session_context,
         };
-        let (req, ctx) = sender.create_poll_request(EXAMPLE_URL)?;
+        let (req, ctx) = sender.create_poll_request(RELAY)?;
         let response = ohttp_gateway_status_response(
             &req.body,
             http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
@@ -1211,7 +1236,7 @@ mod test {
         let persister = InMemoryPersister::default();
         let (sender, receiver, mlkem_key) = pq_sender(&persister)?;
 
-        let (request, ctx) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let (request, ctx) = sender.create_v2_post_request(RELAY)?;
         let (post, response) = answer_classic(&gateway, &request.body, 200, &[]);
         let (body, reply_pk, reply_secret) =
             crate::pq::decrypt_message_a(post.content(), &receiver.0, &mlkem_key)?;
@@ -1233,7 +1258,7 @@ mod test {
             &reply_pk,
             &mut hpke::rand_core::OsRng,
         )?;
-        let (request, ctx) = sender.create_poll_request(EXAMPLE_URL)?;
+        let (request, ctx) = sender.create_poll_request(RELAY)?;
         let (_, response) = answer_classic(&gateway, &request.body, 200, &message_b);
         match sender.process_response(&response, ctx).save(&persister)? {
             OptionalTransitionOutcome::Progress(proposal) =>
@@ -1300,7 +1325,7 @@ mod test {
         let (sender, receiver, mlkem_key) = pq_sender(&persister)?;
         let stored = sender.session_context.pq.as_ref().expect("post-quantum").reply_secret.clone();
         for _ in 0..2 {
-            let (request, _) = sender.create_v2_post_request(EXAMPLE_URL)?;
+            let (request, _) = sender.create_v2_post_request(RELAY)?;
             let (post, _) = answer_classic(&gateway, &request.body, 200, &[]);
             let (_, _, secret) =
                 crate::pq::decrypt_message_a(post.content(), &receiver.0, &mlkem_key)?;
@@ -1325,7 +1350,7 @@ mod test {
         let sender = pq_uri_builder(&HpkeKeyPair::gen_keypair().1, expiration)?
             .build_recommended(FeeRate::BROADCAST_MIN)?
             .save(&persister)?;
-        let (request, _) = sender.create_v2_post_request(EXAMPLE_URL)?;
+        let (request, _) = sender.create_v2_post_request(RELAY)?;
         assert_eq!(request.body.len(), crate::directory::ENCAPSULATED_MESSAGE_BYTES);
         let created = SessionEvent::Created(Box::new(sender.session_context.clone()));
         assert_eq!(serde_json::to_value(&created)?["Created"].get("pq"), None);

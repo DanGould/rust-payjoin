@@ -180,7 +180,7 @@ void main() {
     test("Test retry carries the error", () {
       final pqBuilder = receiverBuilder().withPostQuantum();
       final request = pqBuilder.createKeyRequest(
-        ohttpRelay: "https://example.com",
+        ohttpRelay: "https://relay.example.org",
       );
       final step = pqBuilder.processKeyResponse(
         body: Uint8List(1),
@@ -190,7 +190,7 @@ void main() {
       final retry = step as payjoin.RetryPqKeyPostStep;
       expect(retry.inner.isOhttpDecapsulationFailure(), isTrue);
       // The builder is still there to ask again.
-      pqBuilder.createKeyRequest(ohttpRelay: "https://example.com");
+      pqBuilder.createKeyRequest(ohttpRelay: "https://relay.example.org");
     });
   });
 

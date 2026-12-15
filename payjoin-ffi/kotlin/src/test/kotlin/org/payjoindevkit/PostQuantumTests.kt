@@ -15,11 +15,11 @@ class PostQuantumTests {
     @Test
     fun retryCarriesTheError() {
         val pqBuilder = receiverBuilder().withPostQuantum()
-        val request = pqBuilder.createKeyRequest("https://example.com")
+        val request = pqBuilder.createKeyRequest("https://relay.example.org")
         val step = pqBuilder.processKeyResponse(ByteArray(1), request.clientResponse)
         val retry = assertIs<PqKeyPostStep.Retry>(step)
         assertTrue(retry.inner.isOhttpDecapsulationFailure())
         // The builder is still there to ask again.
-        pqBuilder.createKeyRequest("https://example.com")
+        pqBuilder.createKeyRequest("https://relay.example.org")
     }
 }

@@ -83,12 +83,12 @@ class TestPostQuantum(unittest.TestCase):
 
     def test_retry_carries_the_error(self):
         pq_builder = self.receiver_builder().with_post_quantum()
-        request = pq_builder.create_key_request("https://example.com")
+        request = pq_builder.create_key_request("https://relay.example.org")
         step = pq_builder.process_key_response(bytes(1), request.client_response)
         self.assertTrue(step.is_RETRY())
         self.assertTrue(step.inner.is_ohttp_decapsulation_failure())
         # The builder is still there to ask again.
-        pq_builder.create_key_request("https://example.com")
+        pq_builder.create_key_request("https://relay.example.org")
 
 
 class TestClassifyReceiverTx(unittest.TestCase):

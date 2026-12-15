@@ -195,7 +195,9 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
 
         test("retry carries the error", () => {
             const pqBuilder = receiverBuilder().withPostQuantum();
-            const request = pqBuilder.createKeyRequest("https://example.com");
+            const request = pqBuilder.createKeyRequest(
+                "https://relay.example.org",
+            );
             const step = pqBuilder.processKeyResponse(
                 new Uint8Array(1).buffer,
                 request.clientResponse,
@@ -203,7 +205,7 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
             assert.ok(payjoin.PqKeyPostStep.Retry.instanceOf(step));
             assert.ok(step.inner.inner.isOhttpDecapsulationFailure());
             // The builder is still there to ask again.
-            pqBuilder.createKeyRequest("https://example.com");
+            pqBuilder.createKeyRequest("https://relay.example.org");
         });
     });
 

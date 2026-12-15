@@ -166,6 +166,7 @@ pub(super) mod test {
     use payjoin_test_utils::{BoxError, EXAMPLE_URL};
 
     use super::*;
+    use crate::core::send::v2::test::RELAY;
     use crate::core::Url;
     use crate::ohttp::test::{answer_classic, gateway, relay_corruptions};
     use crate::ohttp::DirectoryResponseError;
@@ -221,7 +222,7 @@ pub(super) mod test {
         status: u16,
         body: &[u8],
     ) -> Result<Result<PqKeyFetchStep, DecapsulationError>, BoxError> {
-        let (request, ctx) = fetch.create_request(EXAMPLE_URL)?;
+        let (request, ctx) = fetch.create_request(RELAY)?;
         let (bhttp_request, response) = answer_classic(&offer.gateway, &request.body, status, body);
         let key_mailbox = crate::pq::key_mailbox_id(offer.pj_param.receiver_pubkey());
         assert_eq!(bhttp_request.control().method(), Some(&b"GET"[..]));
@@ -263,6 +264,19 @@ pub(super) mod test {
             }
             step => panic!("expected Ready, got {step:?}"),
         }
+        Ok(())
+    }
+
+    /// The fetch reaches the directory in the receiver's URI, so a relay of that directory's
+    /// operator is refused.
+    #[test]
+    fn fetch_through_a_relay_of_the_directory_operator_is_refused() -> Result<(), BoxError> {
+        let fetch = key_fetch(&offer()?);
+        for relay in [EXAMPLE_URL, "https://ohttp.EXAMPLE.com"] {
+            let err = fetch.create_request(relay).map(|_| ()).expect_err(relay);
+            assert!(err.to_string().contains("operator of the directory"), "{err}");
+        }
+        assert!(fetch.create_request(RELAY).is_ok());
         Ok(())
     }
 
@@ -347,7 +361,7 @@ pub(super) mod test {
         let offer = offer()?;
         let fetch = key_fetch(&offer);
         for corrupt in relay_corruptions() {
-            let (request, ctx) = fetch.create_request(EXAMPLE_URL)?;
+            let (request, ctx) = fetch.create_request(RELAY)?;
             let (_, response) =
                 answer_classic(&offer.gateway, &request.body, 200, &offer.key_message);
             match fetch.process_response(&corrupt(response), ctx)? {
@@ -411,7 +425,7 @@ pub(super) mod test {
         let expired = Time::try_from(SystemTime::now() - Duration::from_secs(1))?;
         let pj_param = offering_pj_param(HpkeKeyPair::gen_keypair().1, expired);
         let key_fetch = PqKeyFetch::new(&pj_param).expect("the URI offers the layer");
-        let error = key_fetch.create_request(EXAMPLE_URL).err().expect("the URI has expired");
+        let error = key_fetch.create_request(RELAY).err().expect("the URI has expired");
         assert!(error.is_expired());
         Ok(())
     }
