@@ -4,6 +4,7 @@ import 'package:convert/convert.dart';
 import 'package:test/test.dart';
 import "package:payjoin/payjoin.dart" as payjoin;
 
+import "relay_loop.dart";
 import "utils.dart";
 
 // A consensus-encoded transaction with one input and one output. It spends
@@ -16,6 +17,7 @@ final unrelatedTx = Uint8List.fromList(
 );
 
 void main() {
+  group('Relay loop', relayLoopTests);
   group('Test URIs', () {
     test('Test url userinfo rejection', () {
       var uri =
