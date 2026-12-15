@@ -173,6 +173,68 @@ async fn parse_ohttp_keys_response(res: reqwest::Response) -> Result<OhttpKeys, 
     })
 }
 
+/// A client for sending a session's requests through OHTTP relays with
+/// `poll_via_relays` and `post_via_relays`.
+///
+/// Its TLS settings are those described in the [module](self) docs. It
+/// sends no `User-Agent` and no default headers, and it does not follow
+/// redirects, so a relay cannot send the request on to another server.
+pub fn relay_client() -> Result<Client, Error> { Ok(relay_client_builder()?.build()?) }
+
+fn relay_client_builder() -> Result<ClientBuilder, Error> {
+    Ok(client_builder(None)?.redirect(reqwest::redirect::Policy::none()))
+}
+
+/// Sends a session's requests through OHTTP relays, for
+/// [`crate::relay`]'s `poll_via_relays` and `post_via_relays` methods.
+///
+/// It sends the `Content-Type` it is given and no other header of its own,
+/// besides those a [`Client`] adds to every request (`Accept: */*`, and any
+/// default headers the client was built with). Build the client as
+/// [`relay_client`] does, without a user agent, default headers or a
+/// redirect policy, so its requests look like every other client's and go
+/// only to the relay.
+impl crate::relay::RelayHttp for Client {
+    async fn post(
+        &self,
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, crate::relay::RelayHttpError> {
+        use crate::relay::RelayHttpError;
+        let reqwest_error = |e: reqwest::Error| {
+            if e.is_timeout() {
+                RelayHttpError::Timeout
+            } else {
+                RelayHttpError::Transport(Box::new(e))
+            }
+        };
+        let mut response = Client::post(self, url)
+            .header(http::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(reqwest_error)?;
+        if !response.status().is_success() {
+            return Err(RelayHttpError::Status(response.status().as_u16()));
+        }
+        if response.content_length().is_some_and(|len| len > max_bytes as u64) {
+            return Err(RelayHttpError::Oversize);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(reqwest_error)? {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(RelayHttpError::Oversize);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -632,6 +694,142 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{relay_port}"), plain_requests)
+    }
+
+    /// [`relay_client`] that ignores any proxy set in the environment, so it
+    /// reaches the local test server.
+    fn local_client() -> Client { relay_client_builder().unwrap().no_proxy().build().unwrap() }
+
+    /// Serve one request with `response` and return the request head, the
+    /// body as read up to its `Content-Length`.
+    async fn serve_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut stream).await;
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|len| len.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+            (head, body)
+        });
+        (url, served)
+    }
+
+    async fn relay_post(
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, crate::relay::RelayHttpError> {
+        use crate::relay::RelayHttp;
+        RelayHttp::post(
+            &local_client(),
+            url,
+            "message/ohttp-req",
+            b"request".to_vec(),
+            Duration::from_secs(5),
+            max_bytes,
+        )
+        .await
+    }
+
+    /// A relay request carries the body and the given `Content-Type`, and no
+    /// header that would tell this client apart from another.
+    #[tokio::test]
+    async fn relay_post_sends_the_body_and_content_type_only() {
+        let (url, served) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreply".to_vec()).await;
+        assert_eq!(relay_post(&url, 8).await.unwrap(), b"reply");
+        let (head, body) = served.await.unwrap();
+        assert_eq!(body, b"request");
+        let mut names: Vec<String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["accept", "content-length", "content-type", "host"], "{head}");
+        assert!(head.contains("content-type: message/ohttp-req"), "{head}");
+    }
+
+    /// A body longer than the limit fails as soon as it passes the limit,
+    /// whether the relay announces its length or not.
+    #[tokio::test]
+    async fn relay_post_stops_reading_past_the_limit() {
+        use crate::relay::RelayHttpError;
+        let (url, _) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nreply!".to_vec()).await;
+        assert!(matches!(relay_post(&url, 5).await, Err(RelayHttpError::Oversize)));
+        // A body exactly as long as the limit is read whole.
+        let (url, _) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreply".to_vec()).await;
+        assert_eq!(relay_post(&url, 5).await.unwrap(), b"reply");
+        let at_limit = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                         1\r\nr\r\n1\r\ne\r\n1\r\np\r\n1\r\nl\r\n1\r\ny\r\n0\r\n\r\n";
+        let (url, _) = serve_once(at_limit.to_vec()).await;
+        assert_eq!(relay_post(&url, 5).await.unwrap(), b"reply");
+        // The announced length alone is enough: the rest is never read.
+        let (url, _) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc".to_vec()).await;
+        assert!(matches!(relay_post(&url, 5).await, Err(RelayHttpError::Oversize)));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                        1\r\nr\r\n1\r\ne\r\n1\r\np\r\n1\r\nl\r\n1\r\ny\r\n1\r\n!\r\n0\r\n\r\n";
+        let (url, _) = serve_once(chunked.to_vec()).await;
+        assert!(matches!(relay_post(&url, 5).await, Err(RelayHttpError::Oversize)));
+    }
+
+    /// A relay that redirects is answered with its status: the request is
+    /// not sent on to the server it names.
+    #[tokio::test]
+    async fn relay_post_does_not_follow_a_redirect() {
+        use crate::relay::RelayHttpError;
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/", elsewhere.local_addr().unwrap());
+        let (url, _) = serve_once(
+            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                .into_bytes(),
+        )
+        .await;
+        let result = relay_post(&url, 5).await;
+        assert!(matches!(result, Err(RelayHttpError::Status(307))), "{result:?}");
+        let contacted =
+            tokio::time::timeout(Duration::from_millis(200), elsewhere.accept()).await.is_ok();
+        assert!(!contacted, "the redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn relay_post_reports_status_timeout_and_transport_failures() {
+        use crate::relay::{RelayHttp, RelayHttpError};
+        let (url, _) =
+            serve_once(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+        assert!(matches!(relay_post(&url, 5).await, Err(RelayHttpError::Status(502))));
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let result = RelayHttp::post(
+            &local_client(),
+            &url,
+            "message/ohttp-req",
+            vec![],
+            Duration::from_millis(200),
+            5,
+        )
+        .await;
+        assert!(matches!(result, Err(RelayHttpError::Timeout)), "{result:?}");
+        drop(silent);
+
+        assert!(matches!(relay_post(&url, 5).await, Err(RelayHttpError::Transport(_))));
     }
 
     /// Keys from an `http` directory come in a plain request through the
