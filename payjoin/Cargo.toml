@@ -50,6 +50,10 @@ io = [
   "dep:webpki-roots",
 ]
 _manual-tls = ["dep:rustls"]
+# Released as the implicit feature of the optional `rustls` dependency,
+# so builds may enable it. It gates no code. Remove it in the next major
+# release.
+rustls = ["dep:rustls"]
 arbitrary = ["dep:arbitrary", "bitcoin/arbitrary"]
 
 [dependencies]
