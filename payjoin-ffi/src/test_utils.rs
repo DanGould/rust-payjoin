@@ -6,6 +6,7 @@ use payjoin_test_utils::bitcoind::AddressType;
 use payjoin_test_utils::{
     bitcoind, EXAMPLE_URL, INVALID_PSBT, ORIGINAL_PSBT, PAYJOIN_PROPOSAL,
     PAYJOIN_PROPOSAL_WITH_SENDER_INFO, QUERY_PARAMS, RECEIVER_INPUT_CONTRIBUTION,
+    RETRIEVED_ORIGINAL_PAYLOAD_EVENT,
 };
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -232,3 +233,10 @@ pub fn payjoin_proposal_with_sender_info() -> String {
 
 #[uniffi::export]
 pub fn receiver_input_contribution() -> String { RECEIVER_INPUT_CONTRIBUTION.to_string() }
+
+/// A receiver session event, as JSON, recording that the receiver retrieved
+/// the test vector Original PSBT. Append it to the event log of a newly built
+/// receiver and replay the log to get an `UncheckedOriginalPayload` without a
+/// directory or a sender.
+#[uniffi::export]
+pub fn retrieved_original_payload_event() -> String { RETRIEVED_ORIGINAL_PAYLOAD_EVENT.to_string() }

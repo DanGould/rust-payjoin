@@ -86,4 +86,5 @@ export const {
     initBitcoindSenderReceiver,
     initBitcoindSenderReceiverTaproot,
     originalPsbt,
+    retrievedOriginalPayloadEvent,
 } = nativeBinding;

@@ -609,6 +609,51 @@ function testFfiValidation(payjoin: PayjoinModule): void {
     }, /AmountOutOfRange/);
 }
 
+// Drives a receiver offline: the session is built, then told it retrieved
+// the test vector Original PSBT, so no directory or sender is needed.
+function uncheckedOriginalPayload(
+    payjoin: PayjoinModule,
+    persister: InMemoryReceiverPersister,
+): PJ<"UncheckedOriginalPayload"> {
+    new payjoin.ReceiverBuilder(
+        "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+        "https://example.com",
+        payjoin.OhttpKeys.decode(
+            new Uint8Array(
+                Buffer.from(
+                    "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003",
+                    "hex",
+                ),
+            ).buffer,
+        ),
+    )
+        .build()
+        .save(persister);
+    persister.save(testUtils.retrievedOriginalPayloadEvent());
+    const state = payjoin.replayReceiverEventLog(persister).state();
+    assert.strictEqual(state.tag, "UncheckedOriginalPayload");
+    return (state as PJNested<"ReceiveSession", "UncheckedOriginalPayload">)
+        .inner.inner as PJ<"UncheckedOriginalPayload">;
+}
+
+function testReceiverErrors(payjoin: PayjoinModule): void {
+    // A rejected Original surfaces as a fatal protocol error, not as a
+    // storage error.
+    const persister = new InMemoryReceiverPersister();
+    const receiver = uncheckedOriginalPayload(payjoin, persister);
+    try {
+        receiver.applyBroadcastSuitability(undefined, false).save(persister);
+        assert.fail("Expected the Original to be rejected");
+    } catch (e) {
+        assert.ok(
+            payjoin.ReceiverPersistedError.Fatal.instanceOf(e),
+            `Expected a fatal error, got ${e}`,
+        );
+        const [inner] = payjoin.ReceiverPersistedError.Fatal.getInner(e);
+        assert.strictEqual(inner.tag, "Protocol");
+    }
+}
+
 async function testIntegrationV2ToV2(
     payjoin: PayjoinModule,
     mode: TransitionMode,
@@ -803,6 +848,7 @@ async function testIntegrationV2ToV2(
 async function runTests(): Promise<void> {
     await nodejsUniffiInitAsync();
     testFfiValidation(nodejsPayjoin);
+    testReceiverErrors(nodejsPayjoin);
     await testIntegrationV2ToV2(nodejsPayjoin, "callback");
     await testIntegrationV2ToV2(nodejsPayjoin, "nonblocking");
     await testIntegrationV2ToV2(
@@ -813,6 +859,7 @@ async function runTests(): Promise<void> {
 
     await webUniffiInitAsync();
     testFfiValidation(webPayjoin);
+    testReceiverErrors(webPayjoin);
     await testIntegrationV2ToV2(webPayjoin, "callback");
     await testIntegrationV2ToV2(webPayjoin, "nonblocking");
     await testIntegrationV2ToV2(

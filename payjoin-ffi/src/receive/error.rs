@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use payjoin::receive;
 
-use crate::error::{FfiValidationError, ImplementationError};
+use crate::error::{FfiValidationError, ForeignError, ImplementationError};
 use crate::uri::error::IntoUrlError;
 
 /// The top-level error type for the payjoin receiver
@@ -75,6 +75,10 @@ impl From<ImplementationError> for ReceiverPersistedError {
     fn from(value: ImplementationError) -> Self { ReceiverPersistedError::Storage(Arc::new(value)) }
 }
 
+impl From<ForeignError> for ReceiverPersistedError {
+    fn from(value: ForeignError) -> Self { ImplementationError::new(value).into() }
+}
+
 macro_rules! impl_persisted_error_from {
     (
         $api_error_ty:ty,
@@ -114,6 +118,13 @@ impl_persisted_error_from!(receive::ProtocolError, |api_err: receive::ProtocolEr
 });
 
 impl_persisted_error_from!(receive::Error, |api_err: receive::Error| api_err.into());
+
+impl_persisted_error_from!(
+    payjoin::ImplementationError,
+    |api_err: payjoin::ImplementationError| {
+        ReceiverError::Implementation(Arc::new(api_err.into()))
+    }
+);
 
 impl_persisted_error_from!(payjoin::IntoUrlError, |api_err: payjoin::IntoUrlError| {
     ReceiverError::IntoUrl(Arc::new(api_err.into()))

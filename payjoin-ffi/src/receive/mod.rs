@@ -37,9 +37,7 @@ macro_rules! impl_save_for_transition {
 
                 let value = inner.take().expect("Already saved or moved");
 
-                let res = value
-                    .save(&adapter)
-                    .map_err(|e| ReceiverPersistedError::from(ImplementationError::new(e)))?;
+                let res = value.save(&adapter).map_err(ReceiverPersistedError::from)?;
                 Ok(res.into())
             }
 
@@ -54,10 +52,7 @@ macro_rules! impl_save_for_transition {
                     inner.take().expect("Already saved or moved")
                 };
 
-                let res = value
-                    .save_async(&adapter)
-                    .await
-                    .map_err(|e| ReceiverPersistedError::from(ImplementationError::new(e)))?;
+                let res = value.save_async(&adapter).await.map_err(ReceiverPersistedError::from)?;
                 Ok(res.into())
             }
         }
@@ -2490,5 +2485,60 @@ mod tests {
             InputPair::new_p2pkh(trailing_bytes, outpoint()),
             Err(InputPairError::TransactionDecode(TransactionParseError::InvalidTransaction(_)))
         ));
+    }
+
+    #[cfg(feature = "_test-utils")]
+    #[derive(Default)]
+    struct MemoryPersister(std::sync::Mutex<Vec<String>>);
+
+    #[cfg(feature = "_test-utils")]
+    impl JsonReceiverSessionPersister for MemoryPersister {
+        fn save(&self, event: String) -> Result<(), ForeignError> {
+            self.0.lock().expect("lock").push(event);
+            Ok(())
+        }
+        fn load(&self) -> Result<Vec<String>, ForeignError> {
+            Ok(self.0.lock().expect("lock").clone())
+        }
+        fn close(&self) -> Result<(), ForeignError> { Ok(()) }
+    }
+
+    /// A receiver session holding the test vector Original PSBT, built
+    /// without a directory by replaying a fixture event.
+    #[cfg(feature = "_test-utils")]
+    fn unchecked_original_payload() -> (Arc<MemoryPersister>, Arc<UncheckedOriginalPayload>) {
+        let persister = Arc::new(MemoryPersister::default());
+        let ohttp_keys = OhttpKeys::decode(payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("valid ohttp keys");
+        ReceiverBuilder::new(
+            "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4".to_string(),
+            payjoin_test_utils::EXAMPLE_URL.to_string(),
+            Arc::new(ohttp_keys),
+        )
+        .expect("valid builder")
+        .build()
+        .save(persister.clone())
+        .expect("in-memory persister is infallible");
+        persister.save(crate::test_utils::retrieved_original_payload_event()).expect("save");
+        match replay_receiver_event_log(persister.clone()).expect("replay").state() {
+            ReceiveSession::UncheckedOriginalPayload { inner } => (persister, inner),
+            _ => panic!("expected UncheckedOriginalPayload"),
+        }
+    }
+
+    #[cfg(feature = "_test-utils")]
+    #[test]
+    fn save_reports_protocol_rejection_as_fatal_protocol_error() {
+        let (persister, receiver) = unchecked_original_payload();
+        let err = receiver
+            .apply_broadcast_suitability(None, false)
+            .expect("valid fee rate")
+            .save(persister)
+            .map(|_| ())
+            .expect_err("an unbroadcastable original is rejected");
+        assert!(
+            matches!(err, ReceiverPersistedError::Fatal(ReceiverError::Protocol(_))),
+            "expected a fatal protocol error, got {err:?}"
+        );
     }
 }

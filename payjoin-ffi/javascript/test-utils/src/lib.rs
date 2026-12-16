@@ -11,6 +11,11 @@ use serde_json::Value;
 pub fn original_psbt() -> String { payjoin_test_utils::ORIGINAL_PSBT.to_string() }
 
 #[napi]
+pub fn retrieved_original_payload_event() -> String {
+    payjoin_test_utils::RETRIEVED_ORIGINAL_PAYLOAD_EVENT.to_string()
+}
+
+#[napi]
 pub struct BitcoindEnv {
     bitcoind: BitcoindInstance,
     receiver: RpcClient,

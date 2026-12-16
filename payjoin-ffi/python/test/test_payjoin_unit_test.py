@@ -90,6 +90,33 @@ class TestClassifyReceiverTx(unittest.TestCase):
             payjoin.classify_receiver_tx(state, b"\x00")
 
 
+def unchecked_original_payload(persister):
+    # Build a receiver, then record that it retrieved the test vector Original
+    # PSBT, so the session can be driven without a directory or a sender.
+    payjoin.ReceiverBuilder(
+        "tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4",
+        "https://example.com",
+        payjoin.OhttpKeys.decode(
+            bytes.fromhex(
+                "01001604ba48c49c3d4a92a3ad00ecc63a024da10ced02180c73ec12d8a7ad2cc91bb483824fe2bee8d28bfe2eb2fc6453bc4d31cd851e8a6540e86c5382af588d370957000400010003"
+            )
+        ),
+    ).build().save(persister)
+    persister.save(payjoin.retrieved_original_payload_event())
+    state = payjoin.replay_receiver_event_log(persister).state()
+    assert state.is_UNCHECKED_ORIGINAL_PAYLOAD()
+    return cast(payjoin.ReceiveSession.UNCHECKED_ORIGINAL_PAYLOAD, state).inner
+
+
+class TestReceiverErrors(unittest.TestCase):
+    def test_rejected_original_is_a_fatal_protocol_error(self):
+        persister = InMemoryReceiverPersister()
+        receiver = unchecked_original_payload(persister)
+        with self.assertRaises(payjoin.ReceiverPersistedError.Fatal) as ctx:
+            receiver.apply_broadcast_suitability(None, False).save(persister)
+        self.assertIsInstance(ctx.exception[0], payjoin.ReceiverError.Protocol)
+
+
 class TestSenderPersistence(unittest.TestCase):
     def test_sender_persistence(self):
         # Create a receiver to just get the pj uri
