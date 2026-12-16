@@ -24,6 +24,7 @@
 //! Note: Even fresh requests may be linkable via metadata (e.g. client IP, request timing),
 //! but request reuse makes correlation trivial for the relay.
 
+use std::marker::PhantomData;
 use std::str::FromStr;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -846,10 +847,23 @@ impl Receiver<Initialized> {
 /// assert!(receiver.pj_uri().to_string().contains("pj="));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+///
+/// A builder starts [`Classic`]. [`ReceiverBuilder::with_post_quantum`] leads to a
+/// `ReceiverBuilder<PostQuantum>` once the receiver's key message is stored at the directory, and
+/// the sessions that one builds offer BIP 77's post-quantum layer.
 #[derive(Debug, Clone)]
-pub struct ReceiverBuilder(SessionContext);
+pub struct ReceiverBuilder<Mode = Classic>(SessionContext, PhantomData<Mode>);
 
-impl ReceiverBuilder {
+/// The mode of a [`ReceiverBuilder`] whose sessions are classic BIP 77.
+#[derive(Debug, Clone)]
+pub struct Classic;
+
+/// The mode of a [`ReceiverBuilder`] whose sessions offer BIP 77's post-quantum layer. The
+/// receiver key it holds is already tweaked, and its key message is stored at the directory.
+#[derive(Debug, Clone)]
+pub struct PostQuantum;
+
+impl ReceiverBuilder<Classic> {
     /// Creates a new [`ReceiverBuilder`] with the provided parameters.
     ///
     /// This is the beginning of the receiver protocol in Payjoin v2. It uses the passed address,
@@ -880,24 +894,7 @@ impl ReceiverBuilder {
             pq: None,
             pq_reply: None,
         };
-        Ok(Self(session_context))
-    }
-
-    pub fn with_expiration(self, expiration: Duration) -> Self {
-        Self(SessionContext {
-            expiration: Time::from_now(expiration)
-                .expect("specifying expiration as Duration should not fail"),
-            ..self.0
-        })
-    }
-
-    pub fn with_amount(self, amount: Amount) -> Self {
-        Self(SessionContext { amount: Some(amount), ..self.0 })
-    }
-
-    /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
-    pub fn with_max_fee_rate(self, max_fee_rate: FeeRate) -> Self {
-        Self(SessionContext { max_fee_rate, ..self.0 })
+        Ok(Self(session_context, PhantomData))
     }
 
     /// Construct an OHTTP encapsulated request for the directory's key configuration list, to
@@ -946,7 +943,7 @@ impl ReceiverBuilder {
     ///
     /// A sender that finds no key message at the directory can't complete a post-quantum session,
     /// so the returned [`PqReceiverBuilder`] stores it there before it gives back a
-    /// [`ReceiverBuilder`] whose session, and so whose Payjoin URI, can be built.
+    /// `ReceiverBuilder<PostQuantum>` whose session, and so whose Payjoin URI, can be built.
     ///
     /// [`ReceiverBuilder::create_pq_config_request`] obtains `pq_ohttp_keys` from the directory.
     /// A key configuration list obtained another way can be read with
@@ -974,6 +971,28 @@ impl ReceiverBuilder {
             key_message,
         }
     }
+}
+
+impl<Mode> ReceiverBuilder<Mode> {
+    pub fn with_expiration(self, expiration: Duration) -> Self {
+        Self(
+            SessionContext {
+                expiration: Time::from_now(expiration)
+                    .expect("specifying expiration as Duration should not fail"),
+                ..self.0
+            },
+            PhantomData,
+        )
+    }
+
+    pub fn with_amount(self, amount: Amount) -> Self {
+        Self(SessionContext { amount: Some(amount), ..self.0 }, PhantomData)
+    }
+
+    /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
+    pub fn with_max_fee_rate(self, max_fee_rate: FeeRate) -> Self {
+        Self(SessionContext { max_fee_rate, ..self.0 }, PhantomData)
+    }
 
     pub fn build(self) -> NextStateTransition<SessionEvent, Receiver<Initialized>> {
         NextStateTransition::success(
@@ -988,9 +1007,9 @@ impl ReceiverBuilder {
 ///
 /// Returned by [`ReceiverBuilder::with_post_quantum`]. Build the request with
 /// [`PqReceiverBuilder::create_key_request`] and pass the response to
-/// [`PqReceiverBuilder::process_key_response`], which gives back the [`ReceiverBuilder`]. Nothing
-/// is persisted until that builds a session, so an interrupted exchange starts over with a new
-/// [`ReceiverBuilder`].
+/// [`PqReceiverBuilder::process_key_response`], which gives back a `ReceiverBuilder<PostQuantum>`.
+/// Nothing is persisted until that builds a session, so an interrupted exchange starts over with a
+/// new [`ReceiverBuilder`].
 #[derive(Debug, Clone)]
 pub struct PqReceiverBuilder {
     session_context: SessionContext,
@@ -998,12 +1017,26 @@ pub struct PqReceiverBuilder {
 }
 
 /// The outcome of [`PqReceiverBuilder::process_key_response`].
+///
+/// The builder in [`PqKeyPostStep::Stored`] already commits to its key message, so it can't
+/// be asked to offer the post-quantum layer again:
+///
+/// ```compile_fail,E0599
+/// use payjoin::receive::v2::PqKeyPostStep;
+/// use payjoin::PqOhttpKeys;
+///
+/// fn offer_again(step: PqKeyPostStep, pq_ohttp_keys: PqOhttpKeys) {
+///     if let PqKeyPostStep::Stored(builder) = step {
+///         builder.with_post_quantum(pq_ohttp_keys);
+///     }
+/// }
+/// ```
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum PqKeyPostStep {
     /// The directory stored the key message. Sessions this builder builds offer the post-quantum
     /// layer.
-    Stored(ReceiverBuilder),
+    Stored(ReceiverBuilder<PostQuantum>),
     /// The exchange failed in a way another request may cure, such as a server error status or a
     /// response that failed OHTTP decapsulation, which the relay may have caused.
     Retry(PqReceiverBuilder, ProtocolError),
@@ -1047,7 +1080,7 @@ impl PqReceiverBuilder {
         ohttp_context: OhttpResponse,
     ) -> Result<PqKeyPostStep, ProtocolError> {
         match process_post_res(res, ohttp_context) {
-            Ok(()) => Ok(PqKeyPostStep::Stored(ReceiverBuilder(self.session_context))),
+            Ok(()) => Ok(PqKeyPostStep::Stored(ReceiverBuilder(self.session_context, PhantomData))),
             Err(e) => {
                 let is_fatal = e.is_fatal();
                 let e = ProtocolError::V2(InternalSessionError::DirectoryResponse(e).into());
@@ -3907,8 +3940,11 @@ pub mod test {
     /// [`crate::ohttp::test::nested_gateway`], and that directory's gateway.
     fn pq_builder() -> (ohttp::Server, PqOhttpKeys, PqReceiverBuilder) {
         let (gateway, ohttp_keys, pq_ohttp_keys) = crate::ohttp::test::nested_gateway();
-        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() })
-            .with_post_quantum(pq_ohttp_keys.clone());
+        let builder = ReceiverBuilder::<Classic>(
+            SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() },
+            PhantomData,
+        )
+        .with_post_quantum(pq_ohttp_keys.clone());
         (gateway, pq_ohttp_keys, builder)
     }
 
@@ -4014,6 +4050,37 @@ pub mod test {
         Ok(())
     }
 
+    /// The settings a post-quantum builder still takes are not part of its key message, so
+    /// changing them keeps the receiver key and the post-quantum layer the message commits to.
+    #[test]
+    fn post_quantum_builder_settings_keep_the_layer() -> Result<(), BoxError> {
+        use crate::ohttp::test::{answer_nested, NestedAnswer};
+
+        let (gateway, _, builder) = pq_builder();
+        let stored = builder.session_context.clone();
+        let (request, ohttp_ctx) = builder.create_key_request(EXAMPLE_URL)?;
+        let (_, response) = answer_nested(&gateway, &request.body, NestedAnswer::Inner(200, &[]));
+        let builder = match builder.process_key_response(&response, ohttp_ctx)? {
+            PqKeyPostStep::Stored(builder) => builder,
+            PqKeyPostStep::Retry(_, e) => panic!("the key message was stored: {e}"),
+        };
+        let amount = Amount::from_sat(2_000_000);
+        let max_fee_rate = FeeRate::from_sat_per_vb_u32(9);
+        let receiver = builder
+            .with_amount(amount)
+            .with_max_fee_rate(max_fee_rate)
+            .with_expiration(Duration::from_secs(60))
+            .build()
+            .save(&InMemoryPersister::default())?;
+        let session_context = &receiver.session_context;
+        assert_eq!(session_context.receiver_key, stored.receiver_key);
+        assert_eq!(session_context.pq, stored.pq);
+        assert_eq!(session_context.amount, Some(amount));
+        assert_eq!(session_context.max_fee_rate, max_fee_rate);
+        assert!(receiver.pj_uri().to_string().contains("-PQ1"));
+        Ok(())
+    }
+
     /// An expired session has no use for its key message.
     #[test]
     fn create_key_request_expired() {
@@ -4035,7 +4102,10 @@ pub mod test {
         let (gateway, ohttp_keys, pq_ohttp_keys) = nested_gateway();
         let listed = config_list(&[&ohttp_keys.encode()?, &pq_ohttp_keys.encode()]);
         let classic_only = config_list(&[&ohttp_keys.encode()?]);
-        let builder = ReceiverBuilder(SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() });
+        let builder = ReceiverBuilder::<Classic>(
+            SessionContext { ohttp_keys, ..SHARED_CONTEXT.clone() },
+            PhantomData,
+        );
         let process = |status, body: &[u8]| {
             let (request, ohttp_ctx) =
                 builder.create_pq_config_request(EXAMPLE_URL).expect("the request is valid");

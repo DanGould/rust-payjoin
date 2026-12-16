@@ -7,8 +7,10 @@
   `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` tweaks the
   receiver key in the Payjoin URI to commit to it and to a fresh
   ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
-  receiver's key message at the directory and then gives back the
-  `ReceiverBuilder` in a `PqKeyPostStep`. A session that offers the
+  receiver's key message at the directory and then gives back a
+  `ReceiverBuilder<PostQuantum>` in a `PqKeyPostStep`. `ReceiverBuilder`
+  takes a mode parameter, `Classic` by default, so that only a classic
+  builder can be asked for the post-quantum layer. A session that offers the
   layer still accepts and answers classic BIP 77 messages, and refuses
   a plaintext BIP 78 Original PSBT and closes.
 - Add BIP 77's post-quantum layer to the `v2` sender, for callers that

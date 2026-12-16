@@ -12,8 +12,8 @@ use std::fmt;
 use payjoin::bitcoin::Psbt;
 use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
-    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
-    PqReceiverBuilder, Receiver, ReceiverBuilder, UncheckedOriginalPayload,
+    HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PostQuantum,
+    PqKeyPostStep, PqReceiverBuilder, Receiver, ReceiverBuilder, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
     PollingForProposal, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
@@ -239,7 +239,7 @@ impl RelayExchange for ReceiverBuilder {
 impl RelayExchange for PqReceiverBuilder {
     type Persister = ();
     type Ctx = OhttpResponse;
-    type Output = ReceiverBuilder;
+    type Output = ReceiverBuilder<PostQuantum>;
     type Error = payjoin::receive::ProtocolError;
     type BuildError = payjoin::receive::v2::CreateRequestError;
 
@@ -252,7 +252,7 @@ impl RelayExchange for PqReceiverBuilder {
         body: &[u8],
         ctx: OhttpResponse,
         _: &(),
-    ) -> Processed<Self, ReceiverBuilder, Self::Error> {
+    ) -> Processed<Self, ReceiverBuilder<PostQuantum>, Self::Error> {
         match self.process_key_response(body, ctx) {
             Ok(PqKeyPostStep::Stored(builder)) => Processed::Done(builder),
             Ok(PqKeyPostStep::Retry(builder, e)) => Processed::retry(builder, e),

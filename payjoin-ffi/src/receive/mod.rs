@@ -748,7 +748,7 @@ pub struct PqReceiverBuilder(payjoin::receive::v2::PqReceiverBuilder);
 pub enum PqKeyPostStep {
     /// The directory stored the key message. Sessions this builder builds offer the post-quantum
     /// layer.
-    Stored { inner: Arc<ReceiverBuilder> },
+    Stored { inner: Arc<PqReadyReceiverBuilder> },
     /// The exchange failed in a way another request may cure, such as a server error status or a
     /// response that failed OHTTP decapsulation, which the relay may have caused. Ask again with
     /// the same [`PqReceiverBuilder`].
@@ -789,9 +789,47 @@ impl PqReceiverBuilder {
             .process_key_response(body, ctx.into())
             .map_err(|e| ReceiverError::Protocol(Arc::new(e.into())))?;
         Ok(match step {
-            Step::Stored(builder) => PqKeyPostStep::Stored { inner: Arc::new(builder.into()) },
+            Step::Stored(builder) =>
+                PqKeyPostStep::Stored { inner: Arc::new(PqReadyReceiverBuilder(builder)) },
             Step::Retry(_, e) => PqKeyPostStep::Retry { inner: Arc::new(e.into()) },
         })
+    }
+}
+
+/// A builder whose sessions offer BIP 77's post-quantum layer, from
+/// [`PqKeyPostStep::Stored`] once the receiver's key message is stored at the directory.
+///
+/// It takes the settings a [`ReceiverBuilder`] takes, but can't be asked for the post-quantum
+/// layer again: its receiver key already commits to the stored key message.
+#[derive(Clone, Debug, uniffi::Object)]
+pub struct PqReadyReceiverBuilder(
+    payjoin::receive::v2::ReceiverBuilder<payjoin::receive::v2::PostQuantum>,
+);
+
+#[uniffi::export]
+impl PqReadyReceiverBuilder {
+    pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {
+        let amount = validate_amount_sat(amount_sats)?;
+        Ok(Self(self.0.clone().with_amount(amount)))
+    }
+
+    pub fn with_expiration(&self, expiration_secs: u64) -> Result<Self, FfiValidationError> {
+        let expiration = validate_expiration_secs(expiration_secs)?;
+        Ok(Self(self.0.clone().with_expiration(expiration)))
+    }
+
+    /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
+    pub fn with_max_fee_rate(
+        &self,
+        max_effective_fee_rate_sat_per_vb: u64,
+    ) -> Result<Self, FeeRateError> {
+        let fee_rate = FeeRate::from_sat_per_vb(max_effective_fee_rate_sat_per_vb)
+            .ok_or_else(|| FeeRateError::overflow(max_effective_fee_rate_sat_per_vb))?;
+        Ok(Self(self.0.clone().with_max_fee_rate(fee_rate)))
+    }
+
+    pub fn build(&self) -> InitialReceiveTransition {
+        InitialReceiveTransition(Arc::new(RwLock::new(Some(self.0.clone().build()))))
     }
 }
 
