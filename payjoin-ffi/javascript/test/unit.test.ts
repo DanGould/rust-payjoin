@@ -207,14 +207,28 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 payjoin.OhttpKeys.decode(ohttpKeys),
             );
 
-        test("post-quantum needs a post-quantum configuration", () => {
-            assert.equal(receiverBuilder(OHTTP_KEYS).postQuantum(), undefined);
-            assert.ok(receiverBuilder(CONFIG_LIST).postQuantum());
+        test("post-quantum keys come from a configuration list", () => {
+            assert.equal(
+                payjoin.pqOhttpKeysFromConfigList(OHTTP_KEYS),
+                undefined,
+            );
+            const pqOhttpKeys = payjoin.pqOhttpKeysFromConfigList(CONFIG_LIST);
+            assert.ok(pqOhttpKeys);
+            assert.deepEqual(
+                new Uint8Array(
+                    payjoin.PqOhttpKeys.decode(pqOhttpKeys.encode()).encode(),
+                ),
+                new Uint8Array(pqOhttpKeys.encode()),
+            );
+            // The same list decodes as the directory's classic keys.
+            receiverBuilder(CONFIG_LIST);
         });
 
         test("retry carries the error", () => {
-            const pqBuilder = receiverBuilder(CONFIG_LIST).postQuantum();
-            assert.ok(pqBuilder);
+            const pqOhttpKeys = payjoin.pqOhttpKeysFromConfigList(CONFIG_LIST);
+            assert.ok(pqOhttpKeys);
+            const pqBuilder =
+                receiverBuilder(OHTTP_KEYS).withPostQuantum(pqOhttpKeys);
             const request = pqBuilder.createKeyRequest("https://example.com");
             const step = pqBuilder.processKeyResponse(
                 new Uint8Array(1).buffer,

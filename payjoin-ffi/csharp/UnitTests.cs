@@ -202,17 +202,22 @@ public class PostQuantumTests
         new("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4", "https://example.com", OhttpKeys.Decode(ohttpKeys));
 
     [Fact]
-    public void PostQuantumNeedsAPostQuantumConfiguration()
+    public void PqOhttpKeysComeFromAConfigList()
     {
-        Assert.Null(NewReceiverBuilder(OhttpKeysData).PostQuantum());
-        Assert.NotNull(NewReceiverBuilder(ConfigList()).PostQuantum());
+        Assert.Null(PayjoinMethods.PqOhttpKeysFromConfigList(OhttpKeysData));
+        var pqOhttpKeys = PayjoinMethods.PqOhttpKeysFromConfigList(ConfigList());
+        Assert.NotNull(pqOhttpKeys);
+        Assert.Equal(pqOhttpKeys.Encode(), PqOhttpKeys.Decode(pqOhttpKeys.Encode()).Encode());
+        // The same list decodes as the directory's classic keys.
+        NewReceiverBuilder(ConfigList());
     }
 
     [Fact]
     public void RetryCarriesTheError()
     {
-        var pqBuilder = NewReceiverBuilder(ConfigList()).PostQuantum();
-        Assert.NotNull(pqBuilder);
+        var pqOhttpKeys = PayjoinMethods.PqOhttpKeysFromConfigList(ConfigList());
+        Assert.NotNull(pqOhttpKeys);
+        var pqBuilder = NewReceiverBuilder(OhttpKeysData).WithPostQuantum(pqOhttpKeys);
         var request = pqBuilder.CreateKeyRequest("https://example.com");
         var step = pqBuilder.ProcessKeyResponse(new byte[1], request.ClientResponse);
         var retry = Assert.IsType<PqKeyPostStep.Retry>(step);

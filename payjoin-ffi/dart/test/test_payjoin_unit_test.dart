@@ -195,13 +195,25 @@ void main() {
   });
 
   group("Test Post-Quantum", () {
-    test("Test post-quantum needs a post-quantum configuration", () {
-      expect(receiverBuilder(ohttpKeys).postQuantum(), isNull);
-      expect(receiverBuilder(configList()).postQuantum(), isNotNull);
+    test("Test post-quantum keys come from a configuration list", () {
+      expect(payjoin.pqOhttpKeysFromConfigList(configList: ohttpKeys), isNull);
+      final pqOhttpKeys = payjoin.pqOhttpKeysFromConfigList(
+        configList: configList(),
+      )!;
+      expect(
+        payjoin.PqOhttpKeys.decode(bytes: pqOhttpKeys.encode()).encode(),
+        equals(pqOhttpKeys.encode()),
+      );
+      // The same list decodes as the directory's classic keys.
+      receiverBuilder(configList());
     });
 
     test("Test retry carries the error", () {
-      final pqBuilder = receiverBuilder(configList()).postQuantum()!;
+      final pqOhttpKeys = payjoin.pqOhttpKeysFromConfigList(
+        configList: configList(),
+      )!;
+      final pqBuilder = receiverBuilder(ohttpKeys)
+          .withPostQuantum(pqOhttpKeys: pqOhttpKeys);
       final request = pqBuilder.createKeyRequest(
         ohttpRelay: "https://example.com",
       );

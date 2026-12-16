@@ -1,6 +1,7 @@
 package org.payjoindevkit
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -15,14 +16,18 @@ class PostQuantumTests {
         )
 
     @Test
-    fun postQuantumNeedsAPostQuantumConfiguration() {
-        assertNull(receiverBuilder(ohttpKeysData).postQuantum())
-        assertNotNull(receiverBuilder(configListData).postQuantum())
+    fun pqOhttpKeysComeFromAConfigList() {
+        assertNull(pqOhttpKeysFromConfigList(ohttpKeysData))
+        val pqOhttpKeys = assertNotNull(pqOhttpKeysFromConfigList(configListData))
+        assertContentEquals(pqOhttpKeys.encode(), PqOhttpKeys.decode(pqOhttpKeys.encode()).encode())
+        // The same list decodes as the directory's classic keys.
+        receiverBuilder(configListData)
     }
 
     @Test
     fun retryCarriesTheError() {
-        val pqBuilder = assertNotNull(receiverBuilder(configListData).postQuantum())
+        val pqOhttpKeys = assertNotNull(pqOhttpKeysFromConfigList(configListData))
+        val pqBuilder = receiverBuilder(ohttpKeysData).withPostQuantum(pqOhttpKeys)
         val request = pqBuilder.createKeyRequest("https://example.com")
         val step = pqBuilder.processKeyResponse(ByteArray(1), request.clientResponse)
         val retry = assertIs<PqKeyPostStep.Retry>(step)
