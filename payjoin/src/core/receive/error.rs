@@ -100,6 +100,12 @@ impl JsonReply {
         self
     }
 
+    /// The BIP 78 error code sent to the sender.
+    pub fn error_code(&self) -> ErrorCode { self.error_code }
+
+    /// The human-readable message sent to the sender with the error code.
+    pub fn message(&self) -> &str { &self.message }
+
     /// Serialize the Reply to a JSON string
     pub fn to_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
@@ -476,6 +482,13 @@ impl From<InternalInputContributionError> for InputContributionError {
 mod tests {
     use super::*;
     use crate::ImplementationError;
+
+    #[test]
+    fn json_reply_exposes_error_code_and_message() {
+        let reply = JsonReply::new(OriginalPsbtRejected, "Can't broadcast.");
+        assert_eq!(reply.error_code(), ErrorCode::OriginalPsbtRejected);
+        assert_eq!(reply.message(), "Can't broadcast.");
+    }
 
     #[test]
     fn test_json_reply_from_implementation_error() {

@@ -652,6 +652,21 @@ function testReceiverErrors(payjoin: PayjoinModule): void {
         const [inner] = payjoin.ReceiverPersistedError.Fatal.getInner(e);
         assert.strictEqual(inner.tag, "Protocol");
     }
+
+    // After replay, the session's state holds the error to reply with.
+    const state = payjoin.replayReceiverEventLog(persister).state();
+    assert.strictEqual(state.tag, "HasReplyableError");
+    const reply = (
+        state as PJNested<"ReceiveSession", "HasReplyableError">
+    ).inner.inner.errorReply();
+    assert.strictEqual(
+        reply.errorCode(),
+        payjoin.ErrorCode.OriginalPsbtRejected,
+    );
+    assert.strictEqual(
+        reply.message(),
+        "Can't broadcast. PSBT rejected by mempool.",
+    );
 }
 
 async function testIntegrationV2ToV2(

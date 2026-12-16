@@ -116,6 +116,19 @@ class TestReceiverErrors(unittest.TestCase):
             receiver.apply_broadcast_suitability(None, False).save(persister)
         self.assertIsInstance(ctx.exception[0], payjoin.ReceiverError.Protocol)
 
+    def test_has_replyable_error_exposes_error_reply(self):
+        persister = InMemoryReceiverPersister()
+        receiver = unchecked_original_payload(persister)
+        with self.assertRaises(payjoin.ReceiverPersistedError.Fatal):
+            receiver.apply_broadcast_suitability(None, False).save(persister)
+        state = payjoin.replay_receiver_event_log(persister).state()
+        self.assertTrue(state.is_HAS_REPLYABLE_ERROR())
+        reply = cast(
+            payjoin.ReceiveSession.HAS_REPLYABLE_ERROR, state
+        ).inner.error_reply()
+        self.assertEqual(reply.error_code(), payjoin.ErrorCode.ORIGINAL_PSBT_REJECTED)
+        self.assertEqual(reply.message(), "Can't broadcast. PSBT rejected by mempool.")
+
 
 class TestSenderPersistence(unittest.TestCase):
     def test_sender_persistence(self):

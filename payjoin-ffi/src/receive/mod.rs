@@ -1946,6 +1946,10 @@ impl HasReplyableErrorTransition {
 
 #[uniffi::export]
 impl HasReplyableError {
+    /// The error to reply to the sender with: why the receiver rejected the
+    /// sender's Original PSBT.
+    pub fn error_reply(&self) -> Arc<JsonReply> { Arc::new(self.0.error_reply().clone().into()) }
+
     /// Construct an OHTTP encapsulated POST request to post the receiver
     /// error response to the directory so it can be retrieved by the sender.
     pub fn create_error_request(
@@ -2540,5 +2544,25 @@ mod tests {
             matches!(err, ReceiverPersistedError::Fatal(ReceiverError::Protocol(_))),
             "expected a fatal protocol error, got {err:?}"
         );
+    }
+
+    #[cfg(feature = "_test-utils")]
+    #[test]
+    fn has_replyable_error_exposes_error_reply() {
+        let (persister, receiver) = unchecked_original_payload();
+        receiver
+            .apply_broadcast_suitability(None, false)
+            .expect("valid fee rate")
+            .save(persister.clone())
+            .map(|_| ())
+            .expect_err("an unbroadcastable original is rejected");
+        let ReceiveSession::HasReplyableError { inner } =
+            replay_receiver_event_log(persister).expect("replay").state()
+        else {
+            panic!("expected HasReplyableError");
+        };
+        let reply = inner.error_reply();
+        assert_eq!(reply.error_code(), crate::send::error::ErrorCode::OriginalPsbtRejected);
+        assert_eq!(reply.message(), "Can't broadcast. PSBT rejected by mempool.");
     }
 }

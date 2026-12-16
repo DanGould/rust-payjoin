@@ -2007,6 +2007,13 @@ pub struct HasReplyableError {
 /// directory response to [`Receiver<HasReplyableError>::process_error_response`].
 /// Alternatively, call [`Receiver<HasReplyableError>::cancel`] to skip posting the error.
 impl Receiver<HasReplyableError> {
+    /// The error to reply to the sender with.
+    ///
+    /// It says why the receiver rejected the sender's Original PSBT, for
+    /// example a failed broadcast check, and is what
+    /// [`Receiver<HasReplyableError>::create_error_request`] posts.
+    pub fn error_reply(&self) -> &JsonReply { &self.state.error_reply }
+
     /// Cancel the Payjoin session without posting the replyable error to the Payjoin directory.
     ///
     /// Returns a [`MaybeTerminalTransition`] that, once successfully persisted, yields a
@@ -3319,6 +3326,12 @@ pub mod test {
         assert_eq!(pending_fallback.fallback_tx(), &expected_tx);
         assert_events(&persister, &[SessionEvent::ProtocolFailed], false);
         Ok(())
+    }
+
+    #[test]
+    fn has_replyable_error_exposes_error_reply() {
+        let receiver = receiver(HasReplyableError { error_reply: mock_err(), fallback_tx: None });
+        assert_eq!(receiver.error_reply(), &mock_err());
     }
 
     #[test]

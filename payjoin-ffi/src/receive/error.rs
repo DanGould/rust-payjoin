@@ -203,6 +203,15 @@ impl ProtocolError {
 #[uniffi::export(Debug, Eq)]
 pub struct JsonReply(receive::JsonReply);
 
+#[uniffi::export]
+impl JsonReply {
+    /// The BIP 78 error code sent to the sender.
+    pub fn error_code(&self) -> crate::send::error::ErrorCode { self.0.error_code().into() }
+
+    /// The human-readable message sent to the sender with the error code.
+    pub fn message(&self) -> String { self.0.message().to_string() }
+}
+
 impl From<JsonReply> for receive::JsonReply {
     fn from(value: JsonReply) -> Self { value.0 }
 }

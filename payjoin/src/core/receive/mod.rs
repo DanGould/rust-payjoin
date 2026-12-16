@@ -25,6 +25,7 @@ pub use error::{
 use optional_parameters::Params;
 use serde::{Deserialize, Serialize};
 
+pub use crate::core::error_codes::ErrorCode;
 pub use crate::psbt::PsbtInputError;
 use crate::psbt::{
     InputWeightError, InternalInputPair, InternalPsbtInputError, PrevTxOutError, PsbtExt,
