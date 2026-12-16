@@ -361,7 +361,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             response.content, request.client_response
         )
         self.assertTrue(step.is_STORED())
-        return step.inner.build().save(recv_persister)
+        return step.inner.save(recv_persister)
 
     async def fetch_pq_keys(self, pj_uri: PjUri, ohttp_relay: str) -> PqKeys:
         config_fetch = pj_uri.pq_config_fetch()

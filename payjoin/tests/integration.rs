@@ -1308,11 +1308,10 @@ mod integration {
                 let builder = builder.with_post_quantum(pq_ohttp_keys);
                 let (req, ctx) = builder.create_key_request(relay.as_str())?;
                 let res = exchange(services, req, wire).await?;
-                let builder = match builder.process_key_response(&res, ctx)? {
-                    PqKeyPostStep::Stored(builder) => builder,
+                let receiver = match builder.process_key_response(&res, ctx)? {
+                    PqKeyPostStep::Stored(initialized) => initialized.save(persister)?,
                     PqKeyPostStep::Retry(_, e) => return Err(e.into()),
                 };
-                let receiver = builder.build().save(persister)?;
                 assert!(receiver.pj_uri().to_string().contains("-PQ1"));
                 Ok(receiver)
             }

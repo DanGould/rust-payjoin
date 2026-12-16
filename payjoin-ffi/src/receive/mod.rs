@@ -723,8 +723,9 @@ impl ReceiverBuilder {
     /// key configuration list. The session can then only be built classic.
     ///
     /// The returned [`PqReceiverBuilder`] stores the receiver's key message at the directory and
-    /// then gives back a builder for the session. Senders that don't use the layer can still pay
-    /// its Payjoin URI.
+    /// then gives back the session's initial state transition, which keeps this builder's amount,
+    /// expiration and maximum fee rate. Senders that don't use the layer can still pay its Payjoin
+    /// URI.
     pub fn post_quantum(&self) -> Option<Arc<PqReceiverBuilder>> {
         let pq_ohttp_keys = self.1.clone()?;
         Some(Arc::new(PqReceiverBuilder(self.0.clone().with_post_quantum(pq_ohttp_keys))))
@@ -738,17 +739,17 @@ impl ReceiverBuilder {
 /// A receiver session that offers BIP 77's post-quantum layer, before its key message is stored
 /// at the directory.
 ///
-/// Returned by [`ReceiverBuilder::post_quantum`]. Nothing is persisted until a session is built,
-/// so an interrupted exchange starts over with a new [`ReceiverBuilder`].
+/// Returned by [`ReceiverBuilder::post_quantum`]. Nothing is persisted until the key message is
+/// stored, so an interrupted exchange starts over with a new [`ReceiverBuilder`].
 #[derive(Clone, Debug, uniffi::Object)]
 pub struct PqReceiverBuilder(payjoin::receive::v2::PqReceiverBuilder);
 
 /// The outcome of [`PqReceiverBuilder::process_key_response`].
 #[derive(uniffi::Enum)]
 pub enum PqKeyPostStep {
-    /// The directory stored the key message. Sessions this builder builds offer the post-quantum
-    /// layer.
-    Stored { inner: Arc<ReceiverBuilder> },
+    /// The directory stored the key message. Saving the transition starts a session whose
+    /// Payjoin URI offers the post-quantum layer.
+    Stored { inner: Arc<InitialReceiveTransition> },
     /// The exchange failed in a way another request may cure, such as a server error status or a
     /// response that failed OHTTP decapsulation, which the relay may have caused. Ask again with
     /// the same [`PqReceiverBuilder`].
@@ -789,7 +790,9 @@ impl PqReceiverBuilder {
             .process_key_response(body, ctx.into())
             .map_err(|e| ReceiverError::Protocol(Arc::new(e.into())))?;
         Ok(match step {
-            Step::Stored(builder) => PqKeyPostStep::Stored { inner: Arc::new(builder.into()) },
+            Step::Stored(transition) => PqKeyPostStep::Stored {
+                inner: Arc::new(InitialReceiveTransition(Arc::new(RwLock::new(Some(transition))))),
+            },
             Step::Retry(_, e) => PqKeyPostStep::Retry { inner: Arc::new(e.into()) },
         })
     }

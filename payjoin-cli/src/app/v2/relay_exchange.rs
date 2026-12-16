@@ -10,10 +10,10 @@ use std::convert::Infallible;
 use std::fmt;
 
 use payjoin::bitcoin::Psbt;
-use payjoin::persist::{OptionalTransitionOutcome, PersistedError};
+use payjoin::persist::{NextStateTransition, OptionalTransitionOutcome, PersistedError};
 use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
-    PqReceiverBuilder, Receiver, ReceiverBuilder, UncheckedOriginalPayload,
+    PqReceiverBuilder, Receiver, ReceiverBuilder, SessionEvent, UncheckedOriginalPayload,
 };
 use payjoin::send::v2::{
     PollingForProposal, PqConfigFetch, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
@@ -234,12 +234,12 @@ impl RelayExchange for ReceiverBuilder {
     }
 }
 
-/// A receiver storing its post-quantum key message at the directory. The
-/// builder for its session comes back once it is stored.
+/// A receiver storing its post-quantum key message at the directory. Its
+/// session, to be saved, comes back once the key message is stored.
 impl RelayExchange for PqReceiverBuilder {
     type Persister = ();
     type Ctx = OhttpResponse;
-    type Output = ReceiverBuilder;
+    type Output = NextStateTransition<SessionEvent, Receiver<Initialized>>;
     type Error = payjoin::receive::ProtocolError;
     type BuildError = payjoin::receive::v2::CreateRequestError;
 
@@ -252,9 +252,9 @@ impl RelayExchange for PqReceiverBuilder {
         body: &[u8],
         ctx: OhttpResponse,
         _: &(),
-    ) -> Processed<Self, ReceiverBuilder, Self::Error> {
+    ) -> Processed<Self, Self::Output, Self::Error> {
         match self.process_key_response(body, ctx) {
-            Ok(PqKeyPostStep::Stored(builder)) => Processed::Done(builder),
+            Ok(PqKeyPostStep::Stored(session)) => Processed::Done(session),
             Ok(PqKeyPostStep::Retry(builder, e)) => Processed::retry(builder, e),
             Err(e) => Processed::Fatal(e),
         }
