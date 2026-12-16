@@ -39,7 +39,7 @@ v2 = [
   "hkdf",
   "bhttp",
   "ohttp",
-  "chacha20-poly1305",
+  "dep:chacha20-poly1305",
   "directory",
 ]
 #[doc = "Functions to fetch OHTTP keys via CONNECT proxy using reqwest. Enables `v2` since only `v2` uses OHTTP."]
