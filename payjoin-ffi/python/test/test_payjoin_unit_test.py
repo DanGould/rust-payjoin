@@ -43,6 +43,34 @@ class TestURIs(unittest.TestCase):
                 except Exception as e:
                     self.fail(f"Failed to create a valid Uri for {uri}. Error: {e}")
 
+    def test_param(self):
+        uri = payjoin.Uri.parse(
+            "bitcoin:tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4?amount=0.01"
+            "&LIGHTNING=lnbc1x&other=a+b%20c&pj=https://example.com/pj"
+        )
+        pj_uri = uri.check_pj_supported()
+        for key, expected in [
+            ("lightning", "lnbc1x"),
+            ("other", "a+b c"),
+            ("pj", "https://example.com/pj"),
+            ("absent", None),
+        ]:
+            self.assertEqual(uri.param(key), expected, key)
+            self.assertEqual(pj_uri.param(key), expected, key)
+
+    def test_set_label_and_message(self):
+        pj_uri = (
+            payjoin.Uri.parse(
+                "bitcoin:tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4?pj=https://example.com/pj"
+            )
+            .check_pj_supported()
+            .set_label("Coffee & cake")
+            .set_message("table 4 + tip")
+        )
+        reparsed = payjoin.Uri.parse(pj_uri.as_string())
+        self.assertEqual(reparsed.label(), "Coffee & cake")
+        self.assertEqual(reparsed.message(), "table 4 + tip")
+
 
 class TestFeeRate(unittest.TestCase):
     def test_units_agree(self):

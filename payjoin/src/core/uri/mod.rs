@@ -178,6 +178,14 @@ impl<NetVal: NetworkValidation> Uri<NetVal> {
 
     /// The payjoin parameters carried by the URI.
     pub fn extras(&self) -> &MaybePayjoinExtras { &self.extras }
+    /// The value of the first query parameter named `key`, percent-decoded.
+    ///
+    /// Keys match case-insensitively, and a `req-` prefix on either side is
+    /// ignored, as BIP 321 compares them, so `param("pj")` also reads
+    /// `req-pj`. Returns `None` if the parameter is absent, has no value, or
+    /// does not decode to UTF-8. Use it for parameters this crate does not
+    /// interpret, such as `lightning` or `sp`.
+    pub fn param(&self, key: &str) -> Option<String> { self.inner.get(key).and_then(decoded) }
 }
 
 impl Uri<NetworkUnchecked> {
@@ -325,19 +333,59 @@ impl PjUri {
     /// (`lightning`, `sp`, ...) is dropped. A `req-` prefix on `amount`, `pj`
     /// or `pjos` is kept.
     pub fn set_amount(&mut self, amount: Amount) {
+        self.rebuild(Some(amount), self.label(), self.message());
+    }
+
+    /// Sets the label describing the URI, such as the receiver's name.
+    ///
+    /// Every other parameter is kept, in order, including ones this crate
+    /// does not interpret (`lightning`, `sp`, ...). A parameter without a
+    /// value (`?key`) is written back as `key=`. A parameter that cannot be
+    /// written back unchanged, such as a key with a percent escape, is
+    /// dropped along with the others this crate does not interpret, as
+    /// [`PjUri::set_amount`] does.
+    pub fn set_label(&mut self, label: String) {
+        match self.with_param_replaced("label", &label) {
+            Some(inner) => self.inner = inner,
+            None => self.rebuild(self.amount(), Some(label), self.message()),
+        }
+    }
+
+    /// Sets the message describing the transaction to the sender.
+    ///
+    /// Other parameters are kept as with [`PjUri::set_label`].
+    pub fn set_message(&mut self, message: String) {
+        match self.with_param_replaced("message", &message) {
+            Some(inner) => self.inner = inner,
+            None => self.rebuild(self.amount(), self.label(), Some(message)),
+        }
+    }
+
+    /// This URI with every parameter whose base key is `key` removed and
+    /// `key=value` appended, or `None` if the builder rejects a kept
+    /// parameter.
+    fn with_param_replaced(&self, key: &str, value: &str) -> Option<bitcoin_uri::Uri> {
+        let mut builder = bitcoin_uri::UriBuilder::new().address(self.address().clone());
+        for entry in self.inner.params().iter() {
+            if entry.requirement().unwrap_or(&entry.key).eq_ignore_ascii_case(key) {
+                continue;
+            }
+            builder = builder.raw_param(&entry.key, entry.raw_value.as_deref().unwrap_or(""));
+        }
+        builder.param(key, value).build().ok()
+    }
+
+    /// Rebuilds the URI from its address, the given amount, label and message,
+    /// and its payjoin parameters, keeping a `req-` prefix on `amount`, `pj`
+    /// or `pjos`.
+    fn rebuild(&mut self, amount: Option<Amount>, label: Option<String>, message: Option<String>) {
         let required: Vec<&str> = UNDERSTOOD_PARAMS
             .iter()
             .copied()
             .filter(|key| self.inner.get(key).is_some_and(|entry| entry.is_required()))
             .collect();
-        self.inner = build_pj_uri(
-            self.address().clone(),
-            Some(amount),
-            self.label(),
-            self.message(),
-            &self.extras,
-            &required,
-        );
+        self.inner =
+            build_pj_uri(self.address().clone(), amount, label, message, &self.extras, &required);
     }
 
     /// The label describing the URI, if present and valid UTF-8.
@@ -348,6 +396,14 @@ impl PjUri {
 
     /// The validated payjoin parameters carried by the URI.
     pub fn extras(&self) -> &PayjoinExtras { &self.extras }
+    /// The value of the first query parameter named `key`, percent-decoded.
+    ///
+    /// Keys match case-insensitively, and a `req-` prefix on either side is
+    /// ignored, as BIP 321 compares them, so `param("pj")` also reads
+    /// `req-pj`. Returns `None` if the parameter is absent, has no value, or
+    /// does not decode to UTF-8. Use it for parameters this crate does not
+    /// interpret, such as `lightning` or `sp`.
+    pub fn param(&self, key: &str) -> Option<String> { self.inner.get(key).and_then(decoded) }
 }
 
 impl fmt::Display for PjUri {
@@ -688,6 +744,76 @@ mod tests {
             let reparsed = parse_pj(&printed);
             assert_eq!(reparsed.amount(), Some(Amount::from_sat(2_100)));
             assert_eq!(reparsed.extras().output_substitution(), OutputSubstitution::Disabled);
+        }
+
+        #[test]
+        fn param_reads_any_parameter() {
+            let s = uri(&format!(
+                "LIGHTNING=lnbc1x&sp=sp1q%2Bx&flag&req-pj={PJ}&other=a+b%20c&other=second"
+            ));
+            let checked = Uri::try_from(s.as_str()).expect("parses").assume_checked();
+            let pjuri = parse_pj(&s);
+            let endpoint = PJ.replace("%23", "#");
+            for (key, expected) in [
+                // Keys match case-insensitively; values are percent-decoded,
+                // and a `+` stays a `+`.
+                ("lightning", Some("lnbc1x")),
+                ("sp", Some("sp1q+x")),
+                ("other", Some("a+b c")),
+                // A `req-` prefix is matched like BIP 321 does, from either side.
+                ("pj", Some(endpoint.as_str())),
+                ("req-pj", Some(endpoint.as_str())),
+                ("flag", None),
+                ("absent", None),
+            ] {
+                assert_eq!(checked.param(key).as_deref(), expected, "Uri::param({key})");
+                assert_eq!(pjuri.param(key).as_deref(), expected, "PjUri::param({key})");
+            }
+        }
+
+        #[test]
+        fn set_label_and_message() {
+            let mut pjuri = parse_pj(&uri(&format!("amount=0.01&pjos=0&pj={PJ}")));
+            pjuri.set_label("Coffee & cake".to_string());
+            pjuri.set_message("table 4 + tip".to_string());
+
+            let reparsed = parse_pj(&pjuri.to_string());
+            assert_eq!(reparsed.label().as_deref(), Some("Coffee & cake"));
+            assert_eq!(reparsed.message().as_deref(), Some("table 4 + tip"));
+            assert_eq!(reparsed.amount(), Some(Amount::from_sat(1_000_000)));
+            assert_eq!(reparsed.extras().output_substitution(), OutputSubstitution::Disabled);
+            assert_eq!(reparsed.extras().endpoint(), pjuri.extras().endpoint());
+        }
+
+        #[test]
+        fn set_label_and_message_keep_other_params() {
+            let mut pjuri =
+                parse_pj(&uri(&format!("lightning=lnbc1x&label=old&sp=sp1q%2Bx&req-pj={PJ}&flag")));
+            pjuri.set_label("new".to_string());
+            pjuri.set_message("hi".to_string());
+
+            let printed = pjuri.to_string();
+            assert!(printed.contains("req-pj="), "req-pj lost in {printed}");
+            let reparsed = parse_pj(&printed);
+            assert_eq!(reparsed.label().as_deref(), Some("new"));
+            assert_eq!(reparsed.message().as_deref(), Some("hi"));
+            assert_eq!(reparsed.param("lightning").as_deref(), Some("lnbc1x"));
+            assert_eq!(reparsed.param("sp").as_deref(), Some("sp1q+x"));
+            // The builder has no value-less form, so a bare key gains an `=`.
+            assert_eq!(reparsed.param("flag").as_deref(), Some(""));
+            assert_eq!(reparsed.extras().endpoint(), pjuri.extras().endpoint());
+        }
+
+        #[test]
+        fn set_label_drops_params_it_cannot_write_back() {
+            let s = uri(&format!("a%62c=1&lightning=lnbc1x&pj={PJ}"));
+            let parsed = Uri::try_from(s.as_str()).expect("a percent escape in a key parses");
+            let mut pjuri = parsed.assume_checked().check_pj_supported().expect("payjoin uri");
+            pjuri.set_label("new".to_string());
+            let reparsed = parse_pj(&pjuri.to_string());
+            assert_eq!(reparsed.label().as_deref(), Some("new"));
+            assert_eq!(reparsed.param("lightning"), None);
+            assert_eq!(reparsed.extras().endpoint(), pjuri.extras().endpoint());
         }
     }
 }

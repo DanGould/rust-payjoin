@@ -31,6 +31,14 @@ impl Uri {
     pub fn label(&self) -> Option<String> { self.0.label() }
     pub fn message(&self) -> Option<String> { self.0.message() }
 
+    /// The value of the first query parameter named `key`, percent-decoded.
+    ///
+    /// Keys match case-insensitively, and a `req-` prefix is ignored, so
+    /// `param("pj")` also reads `req-pj`. Returns `None` if the parameter is
+    /// absent, has no value, or does not decode to UTF-8. Use it to read
+    /// parameters payjoin does not interpret, such as `lightning` or `sp`.
+    pub fn param(&self, key: String) -> Option<String> { self.0.param(&key) }
+
     pub fn check_pj_supported(&self) -> Result<Arc<PjUri>, PjNotSupported> {
         self.0
             .clone()
@@ -70,6 +78,39 @@ impl PjUri {
         Ok(uri.into())
     }
 
+    /// The label describing the URI, if present and valid UTF-8.
+    pub fn label(&self) -> Option<String> { self.0.label() }
+
+    /// The message describing the URI, if present and valid UTF-8.
+    pub fn message(&self) -> Option<String> { self.0.message() }
+
+    /// Sets the label, such as the receiver's name, and returns a new PjUri.
+    ///
+    /// Every other parameter is kept, including ones payjoin does not
+    /// interpret, such as `lightning`.
+    pub fn set_label(&self, label: String) -> Self {
+        let mut uri = self.0.clone();
+        uri.set_label(label);
+        uri.into()
+    }
+
+    /// Sets the message describing the transaction to the sender, and returns
+    /// a new PjUri.
+    ///
+    /// Every other parameter is kept, as with `set_label`.
+    pub fn set_message(&self, message: String) -> Self {
+        let mut uri = self.0.clone();
+        uri.set_message(message);
+        uri.into()
+    }
+
+    /// The value of the first query parameter named `key`, percent-decoded.
+    ///
+    /// Keys match case-insensitively, and a `req-` prefix is ignored. Returns
+    /// `None` if the parameter is absent, has no value, or does not decode to
+    /// UTF-8.
+    pub fn param(&self, key: String) -> Option<String> { self.0.param(&key) }
+
     pub fn pj_endpoint(&self) -> String { self.0.extras().endpoint().to_string() }
 
     pub fn as_string(&self) -> String { self.0.clone().to_string() }
@@ -94,4 +135,44 @@ impl Url {
     }
     pub fn query(&self) -> Option<String> { self.0.query().map(|x| x.to_string()) }
     pub fn as_string(&self) -> String { self.0.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URI: &str = "bitcoin:tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4?amount=0.01\
+        &LIGHTNING=lnbc1x&other=a+b%20c&pj=https://example.com/pj";
+
+    #[test]
+    fn uri_reads_any_parameter() {
+        let uri = Uri::parse(URI.to_string()).expect("valid uri");
+        let pj_uri = uri.check_pj_supported().expect("payjoin uri");
+        for (key, expected) in [
+            ("lightning", Some("lnbc1x")),
+            ("other", Some("a+b c")),
+            ("pj", Some("https://example.com/pj")),
+            ("absent", None),
+        ] {
+            assert_eq!(uri.param(key.to_string()).as_deref(), expected, "Uri.param({key})");
+            assert_eq!(pj_uri.param(key.to_string()).as_deref(), expected, "PjUri.param({key})");
+        }
+    }
+
+    #[test]
+    fn pj_uri_sets_label_and_message() {
+        let pj_uri = Uri::parse(URI.to_string())
+            .expect("valid uri")
+            .check_pj_supported()
+            .expect("payjoin uri")
+            .set_label("Coffee & cake".to_string())
+            .set_message("table 4 + tip".to_string());
+        assert_eq!(pj_uri.label().as_deref(), Some("Coffee & cake"));
+        assert_eq!(pj_uri.message().as_deref(), Some("table 4 + tip"));
+
+        let reparsed = Uri::parse(pj_uri.as_string()).expect("built uri parses");
+        assert_eq!(reparsed.label().as_deref(), Some("Coffee & cake"));
+        assert_eq!(reparsed.message().as_deref(), Some("table 4 + tip"));
+        assert_eq!(reparsed.amount_sats(), Some(1_000_000));
+    }
 }

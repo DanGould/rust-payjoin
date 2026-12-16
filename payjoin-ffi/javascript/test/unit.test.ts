@@ -105,6 +105,35 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 }
             }
         });
+
+        test("read any parameter", () => {
+            const uri = payjoin.Uri.parse(
+                "bitcoin:tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4?amount=0.01" +
+                    "&LIGHTNING=lnbc1x&other=a+b%20c&pj=https://example.com/pj",
+            );
+            const pjUri = uri.checkPjSupported();
+            for (const [key, expected] of [
+                ["lightning", "lnbc1x"],
+                ["other", "a+b c"],
+                ["pj", "https://example.com/pj"],
+                ["absent", undefined],
+            ] as const) {
+                assert.strictEqual(uri.param(key), expected, key);
+                assert.strictEqual(pjUri.param(key), expected, key);
+            }
+        });
+
+        test("set label and message", () => {
+            const pjUri = payjoin.Uri.parse(
+                "bitcoin:tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4?pj=https://example.com/pj",
+            )
+                .checkPjSupported()
+                .setLabel("Coffee & cake")
+                .setMessage("table 4 + tip");
+            const reparsed = payjoin.Uri.parse(pjUri.asString());
+            assert.strictEqual(reparsed.label(), "Coffee & cake");
+            assert.strictEqual(reparsed.message(), "table 4 + tip");
+        });
     });
 
     describe(`[${name}] Fee rate tests`, () => {
