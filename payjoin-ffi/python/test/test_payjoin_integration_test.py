@@ -82,9 +82,8 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             receiver_address, directory, ohttp_keys, recv_persister
         ).pj_uri()
 
-        with self.assertRaises(SenderInputError.FfiValidation) as ctx:
-            SenderBuilder(original_psbt(), pj_uri).build_recommended(2**64 - 1)
-        self.assertIsInstance(ctx.exception[0], FfiValidationError.FeeRateOutOfRange)
+        with self.assertRaises(FfiValidationError.FeeRateOutOfRange):
+            FeeRate.from_sat_per_kwu(2**64 - 1)
 
         # PjUri rejects amount out of range.
         with self.assertRaises(FfiValidationError.AmountOutOfRange):
@@ -313,7 +312,9 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         recv_persister: InMemoryReceiverPersister,
         mode: TransitionMode,
     ):
-        provisional_proposal = proposal.apply_fee_range(1, 10).save(recv_persister)
+        provisional_proposal = proposal.apply_fee_range(
+            FeeRate.from_sat_per_vb(1), FeeRate.from_sat_per_vb(10)
+        ).save(recv_persister)
         return await self.process_provisional_proposal(
             provisional_proposal, recv_persister, mode
         )
@@ -377,7 +378,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             psbt = build_sweep_psbt(self.sender, pj_uri)
             req_ctx: WithReplyKey = (
                 SenderBuilder(psbt, pj_uri)
-                .build_recommended(1000)
+                .build_recommended(FeeRate.from_sat_per_kwu(1000))
                 .save(sender_persister)
             )
             request_send: RequestOhttpContext = req_ctx.create_v2_post_request(

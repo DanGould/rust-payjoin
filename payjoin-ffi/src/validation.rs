@@ -113,18 +113,6 @@ pub(crate) fn validate_fee_rate_sat_per_kwu(value: u64) -> Result<FeeRate, FfiVa
     Ok(fee_rate)
 }
 
-pub(crate) fn validate_fee_rate_sat_per_vb_opt(
-    value: Option<u64>,
-) -> Result<Option<FeeRate>, FfiValidationError> {
-    value.map(validate_fee_rate_sat_per_vb).transpose()
-}
-
-pub(crate) fn validate_fee_rate_sat_per_kwu_opt(
-    value: Option<u64>,
-) -> Result<Option<FeeRate>, FfiValidationError> {
-    value.map(validate_fee_rate_sat_per_kwu).transpose()
-}
-
 pub(crate) fn validate_expiration_secs(seconds: u64) -> Result<Duration, FfiValidationError> {
     let max = u32::MAX as u64;
     if seconds > max {

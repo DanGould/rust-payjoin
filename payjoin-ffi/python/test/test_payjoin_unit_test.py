@@ -44,6 +44,22 @@ class TestURIs(unittest.TestCase):
                     self.fail(f"Failed to create a valid Uri for {uri}. Error: {e}")
 
 
+class TestFeeRate(unittest.TestCase):
+    def test_units_agree(self):
+        per_vb = payjoin.FeeRate.from_sat_per_vb(2)
+        self.assertEqual(per_vb, payjoin.FeeRate.from_sat_per_kwu(500))
+        self.assertEqual(per_vb.to_sat_per_kwu(), 500)
+
+    def test_rate_below_one_sat_per_vb(self):
+        rate = payjoin.FeeRate.from_sat_per_kwu(25)
+        self.assertEqual(rate.to_sat_per_kwu(), 25)
+        self.assertEqual(rate.to_sat_per_vb_ceil(), 1)
+
+    def test_out_of_range(self):
+        with self.assertRaises(payjoin.FfiValidationError.FeeRateOutOfRange):
+            payjoin.FeeRate.from_sat_per_vb(2**64 - 1)
+
+
 class TestReceiverPersistence(unittest.TestCase):
     def test_receiver_persistence(self):
         persister = InMemoryReceiverPersister()
@@ -152,7 +168,9 @@ class TestSenderPersistence(unittest.TestCase):
         persister = InMemorySenderPersister()
         psbt = payjoin.original_psbt()
         with_reply_key = (
-            payjoin.SenderBuilder(psbt, uri).build_recommended(1000).save(persister)
+            payjoin.SenderBuilder(psbt, uri)
+            .build_recommended(payjoin.FeeRate.from_sat_per_kwu(1000))
+            .save(persister)
         )
 
 
@@ -207,7 +225,7 @@ class TestSenderAsyncPersistence(unittest.TestCase):
             psbt = payjoin.original_psbt()
             with_reply_key = await (
                 payjoin.SenderBuilder(psbt, uri)
-                .build_recommended(1000)
+                .build_recommended(payjoin.FeeRate.from_sat_per_kwu(1000))
                 .save_async(persister)
             )
 
@@ -287,7 +305,9 @@ class TestSenderCancel(unittest.TestCase):
         persister = InMemorySenderPersister()
         psbt = payjoin.original_psbt()
         with_reply_key = (
-            payjoin.SenderBuilder(psbt, uri).build_recommended(1000).save(persister)
+            payjoin.SenderBuilder(psbt, uri)
+            .build_recommended(payjoin.FeeRate.from_sat_per_kwu(1000))
+            .save(persister)
         )
         cancel_transition = with_reply_key.cancel()
         pending_fallback = cancel_transition.save(persister)
@@ -326,7 +346,7 @@ class TestSenderCancelAsync(unittest.TestCase):
             psbt = payjoin.original_psbt()
             with_reply_key = await (
                 payjoin.SenderBuilder(psbt, uri)
-                .build_recommended(1000)
+                .build_recommended(payjoin.FeeRate.from_sat_per_kwu(1000))
                 .save_async(persister)
             )
             cancel_transition = with_reply_key.cancel()

@@ -36,7 +36,7 @@ use payjoin::bitcoin::{Address, Amount, Network};
 use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_sender_event_log, CanBroadcast, InitializedTransitionOutcome, IsInputOwned,
+    replay_sender_event_log, CanBroadcast, FeeRate, InitializedTransitionOutcome, IsInputOwned,
     IsOutputKnown, IsScriptOwned, JsonReceiverSessionPersister, JsonSenderSessionPersister,
     OhttpKeys, PjUri, PollingForProposalTransitionOutcome, ProcessPsbt, ReceiveSession,
     ReceiverBuilder, SendSession, SenderBuilder,
@@ -127,10 +127,9 @@ fn flag(u: &mut Unstructured<'_>) -> bool { u.arbitrary().unwrap_or(false) }
 
 fn rarely(u: &mut Unstructured<'_>) -> bool { u.arbitrary::<u8>().unwrap_or(0) >= RARE_FROM }
 
-// The bindings take fee rates as plain integers, not `FeeRate`: sat/kwu for
-// the sender builders and sat/vb for `apply_fee_range`. The core roundtrip
-// uses `FeeRate` because it calls the Rust API directly; here u64 is what the
-// FFI surface accepts, so the scenario generates it directly.
+// The scenario draws fee rates as integers and builds the bindings'
+// `FeeRate` from them: sat/kwu for the sender builders and the broadcast
+// check, sat/vb for `apply_fee_range`.
 fn fee_rate(u: &mut Unstructured<'_>) -> u64 { u.int_in_range(0..=MAX_FEE_RATE).unwrap_or(0) }
 
 fn optional_fee_rate(u: &mut Unstructured<'_>) -> Option<u64> { rarely(u).then(|| fee_rate(u)) }
@@ -439,11 +438,12 @@ fn receive(
     }
 
     let maybe_owned = if s.check_broadcast {
+        let Ok(min_fee_rate) = s.receiver_min_fee_rate.map(FeeRate::from_sat_per_kwu).transpose()
+        else {
+            return Reply::Nothing;
+        };
         let transition =
-            match unchecked.check_broadcast_suitability(s.receiver_min_fee_rate, wallet.clone()) {
-                Ok(t) => t,
-                Err(_) => return Reply::Nothing,
-            };
+            unchecked.check_broadcast_suitability(min_fee_rate.map(Arc::new), wallet.clone());
         replyable!(transition.save(recv_persister.clone()))
     } else {
         unchecked.assume_interactive_receiver().save(recv_persister.clone()).expect(INFALLIBLE)
@@ -462,11 +462,14 @@ fn receive(
         wants_outputs.commit_outputs().save(recv_persister.clone()).expect(INFALLIBLE);
     let wants_fee_range =
         wants_inputs.commit_inputs().save(recv_persister.clone()).expect(INFALLIBLE);
-    let Ok(fee_transition) =
-        wants_fee_range.apply_fee_range(s.receiver_min_fee_rate, s.receiver_max_fee_rate)
+    let per_vb = |rate: Option<u64>| rate.map(FeeRate::from_sat_per_vb).transpose();
+    let (Ok(min_fee_rate), Ok(max_fee_rate)) =
+        (per_vb(s.receiver_min_fee_rate), per_vb(s.receiver_max_fee_rate))
     else {
         return Reply::Nothing;
     };
+    let fee_transition =
+        wants_fee_range.apply_fee_range(min_fee_rate.map(Arc::new), max_fee_rate.map(Arc::new));
     let Ok(provisional) = fee_transition.save(recv_persister.clone()) else {
         return Reply::Nothing;
     };
@@ -526,11 +529,15 @@ fn run_session(
     } else {
         builder
     };
+    let Ok(min_fee_rate) = FeeRate::from_sat_per_kwu(s.sender_min_fee_rate) else {
+        return Stage::Rejected;
+    };
+    let min_fee_rate = Arc::new(min_fee_rate);
     let built = match s.build {
-        Build::Recommended => builder.build_recommended(s.sender_min_fee_rate),
-        Build::NonIncentivizing => builder.build_non_incentivizing(s.sender_min_fee_rate),
+        Build::Recommended => builder.build_recommended(min_fee_rate),
+        Build::NonIncentivizing => builder.build_non_incentivizing(min_fee_rate),
         Build::AdditionalFee { max, change_index, clamp } =>
-            builder.build_with_additional_fee(max, change_index, s.sender_min_fee_rate, clamp),
+            builder.build_with_additional_fee(max, change_index, min_fee_rate, clamp),
     };
     let Ok(built) = built else { return Stage::Rejected };
     let sender = built.save(send_persister.clone()).expect(INFALLIBLE);

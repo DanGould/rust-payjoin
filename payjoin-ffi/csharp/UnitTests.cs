@@ -120,7 +120,7 @@ public class PersistenceTests
         var psbt = PayjoinMethods.OriginalPsbt();
         
         var withReplyKey = new SenderBuilder(psbt, uri)
-            .BuildRecommended(1000)
+            .BuildRecommended(FeeRate.FromSatPerKwu(1000))
             .Save(senderPersister);
 
         var replayed = PayjoinMethods.ReplaySenderEventLog(senderPersister);
@@ -162,7 +162,7 @@ public class PersistenceTests
         var psbt = PayjoinMethods.OriginalPsbt();
 
         var withReplyKey = await new SenderBuilder(psbt, uri)
-            .BuildRecommended(1000)
+            .BuildRecommended(FeeRate.FromSatPerKwu(1000))
             .SaveAsync(senderPersister);
 
         var replayed = await PayjoinMethods.ReplaySenderEventLogAsync(senderPersister);
@@ -239,7 +239,7 @@ public class CancelTests
         var senderPersister = new InMemorySenderPersister();
         var psbt = PayjoinMethods.OriginalPsbt();
         var withReplyKey = new SenderBuilder(psbt, uri)
-            .BuildRecommended(1000)
+            .BuildRecommended(FeeRate.FromSatPerKwu(1000))
             .Save(senderPersister);
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = cancelTransition.Save(senderPersister);
@@ -269,7 +269,7 @@ public class CancelTests
         var senderPersister = new InMemorySenderPersisterAsync();
         var psbt = PayjoinMethods.OriginalPsbt();
         var withReplyKey = await new SenderBuilder(psbt, uri)
-            .BuildRecommended(1000)
+            .BuildRecommended(FeeRate.FromSatPerKwu(1000))
             .SaveAsync(senderPersister);
         var cancelTransition = withReplyKey.Cancel();
         var pendingFallback = await cancelTransition.SaveAsync(senderPersister);
@@ -389,39 +389,16 @@ public class ValidationTests
 
         var ex = Assert.Throws<SenderInputException.FfiValidation>(() =>
         {
-            builder.BuildWithAdditionalFee(21_000_000UL * 100_000_000UL + 1, null, 1000, false);
+            builder.BuildWithAdditionalFee(21_000_000UL * 100_000_000UL + 1, null, FeeRate.FromSatPerKwu(1000), false);
         });
 
         Assert.IsType<FfiValidationException.AmountOutOfRange>(ex.v1);
     }
 
     [Fact]
-    public void SenderBuilderWithAdditionalFeeRejectsFeeRateOverflow()
+    public void FeeRateRejectsOverflow()
     {
-        using var uri = CreateV2PjUri();
-        var psbt = PayjoinMethods.OriginalPsbt();
-        using var builder = new SenderBuilder(psbt, uri);
-
-        var ex = Assert.Throws<SenderInputException.FfiValidation>(() =>
-        {
-            builder.BuildWithAdditionalFee(1, null, ulong.MaxValue, false);
-        });
-
-        Assert.IsType<FfiValidationException.FeeRateOutOfRange>(ex.v1);
-    }
-
-    [Fact]
-    public void SenderBuilderNonIncentivizingRejectsFeeRateOverflow()
-    {
-        using var uri = CreateV2PjUri();
-        var psbt = PayjoinMethods.OriginalPsbt();
-        using var builder = new SenderBuilder(psbt, uri);
-
-        var ex = Assert.Throws<SenderInputException.FfiValidation>(() =>
-        {
-            builder.BuildNonIncentivizing(ulong.MaxValue);
-        });
-
-        Assert.IsType<FfiValidationException.FeeRateOutOfRange>(ex.v1);
+        Assert.Throws<FfiValidationException.FeeRateOutOfRange>(() => FeeRate.FromSatPerKwu(ulong.MaxValue));
+        Assert.Throws<FfiValidationException.FeeRateOutOfRange>(() => FeeRate.FromSatPerVb(ulong.MaxValue));
     }
 }

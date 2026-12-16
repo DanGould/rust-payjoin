@@ -1245,15 +1245,20 @@ fn run(u: &mut Unstructured) -> arbitrary::Result<usize> {
         1 => Some(min_vb.unwrap_or(1).saturating_add(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_VB)?)),
         _ => fee_rate_arg(u)?,
     };
-    let result = state.apply_fee_range(min_vb, max_vb);
+    let per_vb = |rate: Option<u64>| rate.map(payjoin_ffi::FeeRate::from_sat_per_vb).transpose();
+    let (min_rate, max_rate) = (per_vb(min_vb), per_vb(max_vb));
     let rates_valid = [min_vb, max_vb].into_iter().flatten().all(ffi_valid_fee_rate);
-    assert_eq!(result.is_ok(), rates_valid, "apply_fee_range misjudged its fee rates");
-    let Ok(transition) = result else { return Ok(2) };
+    assert_eq!(
+        min_rate.is_ok() && max_rate.is_ok(),
+        rates_valid,
+        "FeeRate misjudged the fee rates"
+    );
+    let (Ok(min_rate), Ok(max_rate)) = (min_rate, max_rate) else { return Ok(2) };
+    let (min_rate, max_rate) = (min_rate.map(Arc::new), max_rate.map(Arc::new));
+    let transition = state.apply_fee_range(min_rate.clone(), max_rate.clone());
     let (next, outcome) = save!(&Store::draw(&log, u)?, transition);
     check_fee_range(&original, &inputs, &inputs_event, change_vout, min_vb, max_vb, &outcome);
-    let replayed = replayed!(&log, WantsFeeRange)
-        .apply_fee_range(min_vb, max_vb)
-        .expect("validated once already");
+    let replayed = replayed!(&log, WantsFeeRange).apply_fee_range(min_rate, max_rate);
     let (_, replayed_outcome) = save!(&Store::draw(&log, u)?, replayed);
     assert_eq!(outcome, replayed_outcome, "the replayed session applied the fee range differently");
     let Some(state) = next.map(Arc::new) else { return Ok(2) };

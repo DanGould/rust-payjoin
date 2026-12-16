@@ -274,7 +274,10 @@ class ReceiverProcessor {
         proposal: PJ<"WantsFeeRange">,
     ): Promise<PJ<"PayjoinProposal">> {
         const provisionalProposal = proposal
-            .applyFeeRange(1n, 10n)
+            .applyFeeRange(
+                this.payjoin.FeeRate.fromSatPerVb(1n),
+                this.payjoin.FeeRate.fromSatPerVb(10n),
+            )
             .save(this.recvPersister) as PJ<"ProvisionalProposal">;
         return this.processProvisionalProposal(provisionalProposal);
     }
@@ -586,15 +589,10 @@ function testFfiValidation(payjoin: PayjoinModule): void {
         "bitcoin:2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7?pjos=0&pj=HTTPS://PAYJO.IN/TXJCGKTKXLUUZ%23EX1WKV8CEC-OH1QYPM59NK2LXXS4890SUAXXYT25Z2VAPHP0X7YEYCJXGWAG6UG9ZU6NQ-RK1Q0DJS3VVDXWQQTLQ8022QGXSX7ML9PHZ6EDSF6AKEWQG758JPS2EV",
     ).checkPjSupported();
     const psbt = testUtils.originalPsbt();
-    try {
-        new payjoin.SenderBuilder(psbt, v2PjUri).buildRecommended(
-            18446744073709551615n,
-        );
-        assert.fail("Expected FeeRateOutOfRange error");
-    } catch (e) {
-        const [inner] = payjoin.SenderInputError.FfiValidation.getInner(e);
-        assert.strictEqual(inner.tag, "FeeRateOutOfRange");
-    }
+    assert.throws(
+        () => payjoin.FeeRate.fromSatPerKwu(18446744073709551615n),
+        /FeeRateOutOfRange/,
+    );
 
     // A BIP 78 (v1) endpoint must surface as a typed error the caller can handle.
     try {
@@ -718,7 +716,7 @@ async function testIntegrationV2ToV2(
     const pjUri = session.pjUri();
     const psbt = buildSweepPsbt(sender, pjUri as PJ<"PjUri">);
     const reqCtx = new payjoin.SenderBuilder(psbt, pjUri)
-        .buildRecommended(1000n)
+        .buildRecommended(payjoin.FeeRate.fromSatPerKwu(1000n))
         .save(senderPersister);
 
     const request = reqCtx.createV2PostRequest(ohttpRelay);

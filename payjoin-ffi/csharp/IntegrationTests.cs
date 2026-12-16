@@ -489,7 +489,7 @@ namespace Payjoin.Tests
             InMemoryReceiverPersister recvPersister,
             TransitionMode mode)
         {
-            using var transition = proposal.ApplyFeeRange(1, 10);
+            using var transition = proposal.ApplyFeeRange(FeeRate.FromSatPerVb(1), FeeRate.FromSatPerVb(10));
             using var provisional = transition.Save(recvPersister);
 
             return ProcessProvisionalProposal(provisional, receiverRpc, recvPersister, mode);
@@ -668,11 +668,10 @@ namespace Payjoin.Tests
 
             var psbt = PayjoinMethods.OriginalPsbt();
 
-            var feeRateOutOfRange = Assert.Throws<SenderInputException.FfiValidation>(() =>
+            Assert.Throws<FfiValidationException.FeeRateOutOfRange>(() =>
             {
-                new SenderBuilder(psbt, pjUri).BuildRecommended(ulong.MaxValue);
+                FeeRate.FromSatPerKwu(ulong.MaxValue);
             });
-            Assert.IsType<FfiValidationException.FeeRateOutOfRange>(feeRateOutOfRange.v1);
 
             Assert.Throws<FfiValidationException.AmountOutOfRange>(() =>
             {
@@ -754,7 +753,7 @@ namespace Payjoin.Tests
             // transaction. Save persists the sender session the same way the
             // receiver side persists its own.
             using var senderBuilder = new SenderBuilder(psbt, pjUri);
-            using var senderTransition = senderBuilder.BuildRecommended(1000);
+            using var senderTransition = senderBuilder.BuildRecommended(FeeRate.FromSatPerKwu(1000));
             using var reqCtx = senderTransition.Save(senderPersister);
 
             // Post the original PSBT to the receiver's directory mailbox, OHTTP

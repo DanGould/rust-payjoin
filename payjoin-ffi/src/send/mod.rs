@@ -8,11 +8,12 @@ pub use error::{
 
 use crate::error::ForeignError;
 pub use crate::error::{ImplementationError, SerdeJsonError};
+use crate::fee_rate::FeeRate;
 use crate::ohttp::ClientResponse;
 use crate::request::Request;
 use crate::send::error::{SenderPersistedError, SenderReplayError};
 use crate::uri::PjUri;
-use crate::validation::{validate_amount_sat, validate_fee_rate_sat_per_kwu};
+use crate::validation::validate_amount_sat;
 
 pub mod error;
 
@@ -390,12 +391,11 @@ impl SenderBuilder {
     // This method fails if no recommendation can be made or if the PSBT is malformed.
     pub fn build_recommended(
         &self,
-        min_fee_rate_sat_per_kwu: u64,
+        min_fee_rate: Arc<FeeRate>,
     ) -> Result<InitialSendTransition, SenderInputError> {
-        let fee_rate = validate_fee_rate_sat_per_kwu(min_fee_rate_sat_per_kwu)?;
         self.0
             .clone()
-            .build_recommended(fee_rate)
+            .build_recommended(min_fee_rate.as_ref().into())
             .map(|transition| InitialSendTransition(Arc::new(RwLock::new(Some(transition)))))
             .map_err(|e: payjoin::send::BuildSenderError| {
                 SenderInputError::Build(Arc::new(e.into()))
@@ -418,17 +418,16 @@ impl SenderBuilder {
         &self,
         max_fee_contribution_sats: u64,
         change_index: Option<u8>,
-        min_fee_rate_sat_per_kwu: u64,
+        min_fee_rate: Arc<FeeRate>,
         clamp_fee_contribution: bool,
     ) -> Result<InitialSendTransition, SenderInputError> {
         let max_fee_contribution = validate_amount_sat(max_fee_contribution_sats)?;
-        let fee_rate = validate_fee_rate_sat_per_kwu(min_fee_rate_sat_per_kwu)?;
         self.0
             .clone()
             .build_with_additional_fee(
                 max_fee_contribution,
                 change_index.map(|x| x as usize),
-                fee_rate,
+                min_fee_rate.as_ref().into(),
                 clamp_fee_contribution,
             )
             .map(|transition| InitialSendTransition(Arc::new(RwLock::new(Some(transition)))))
@@ -442,12 +441,11 @@ impl SenderBuilder {
     /// This function disables contribution.
     pub fn build_non_incentivizing(
         &self,
-        min_fee_rate_sat_per_kwu: u64,
+        min_fee_rate: Arc<FeeRate>,
     ) -> Result<InitialSendTransition, SenderInputError> {
-        let fee_rate = validate_fee_rate_sat_per_kwu(min_fee_rate_sat_per_kwu)?;
         self.0
             .clone()
-            .build_non_incentivizing(fee_rate)
+            .build_non_incentivizing(min_fee_rate.as_ref().into())
             .map(|transition| InitialSendTransition(Arc::new(RwLock::new(Some(transition)))))
             .map_err(|e: payjoin::send::BuildSenderError| {
                 SenderInputError::Build(Arc::new(e.into()))

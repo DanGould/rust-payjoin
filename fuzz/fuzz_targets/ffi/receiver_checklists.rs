@@ -13,7 +13,7 @@ use payjoin::receive::{
 };
 use payjoin_ffi::error::ForeignError;
 use payjoin_ffi::{
-    replay_receiver_event_log, CanBroadcast, IsInputOwned, IsOutputKnown, IsScriptOwned,
+    replay_receiver_event_log, CanBroadcast, FeeRate, IsInputOwned, IsOutputKnown, IsScriptOwned,
     JsonReceiverSessionPersister, JsonReceiverSessionPersisterAsync, MaybeInputsOwned, OutPoint,
     ReceiveSession, UncheckedOriginalPayload,
 };
@@ -346,22 +346,22 @@ fn broadcast_stage(
         true if rare(u)? => Some(u.arbitrary::<u64>()?),
         true => Some(u.int_in_range(0..=MAX_FEE_RATE_SAT_PER_KWU)?),
     };
+    let Ok(min_fee_rate) = min_fee_rate.map(FeeRate::from_sat_per_kwu).transpose() else {
+        return Ok((None, Vec::new()));
+    };
+    let min_fee_rate = min_fee_rate.map(Arc::new);
     let suitable = !rare(u)?;
 
     if rare(u)? {
         let oracle = Oracle::new(vec![suitable], Some(0));
-        if let Ok(transition) = state.check_broadcast_suitability(min_fee_rate, oracle) {
-            let (_, outcome) = save!(&Store::draw(log, u)?, transition);
-            assert_eq!(outcome, REJECTED, "a failing broadcast callback advanced the session");
-        }
+        let transition = state.check_broadcast_suitability(min_fee_rate.clone(), oracle);
+        let (_, outcome) = save!(&Store::draw(log, u)?, transition);
+        assert_eq!(outcome, REJECTED, "a failing broadcast callback advanced the session");
     }
 
     let oracle = Oracle::new(vec![suitable], None);
-    let by_callback = state.check_broadcast_suitability(min_fee_rate, oracle.clone());
-    let by_flag = state.apply_broadcast_suitability(min_fee_rate, suitable);
-    let (Ok(by_callback), Ok(by_flag)) = (by_callback, by_flag) else {
-        return Ok((None, Vec::new()));
-    };
+    let by_callback = state.check_broadcast_suitability(min_fee_rate.clone(), oracle.clone());
+    let by_flag = state.apply_broadcast_suitability(min_fee_rate.clone(), suitable);
 
     let (next, callback_outcome) = save!(&Store::draw(log, u)?, by_callback);
     let (_, flag_outcome) = save!(&Store::draw(log, u)?, by_flag);
@@ -373,9 +373,8 @@ fn broadcast_stage(
     assert_eq!(callback_outcome, flag_outcome, "broadcast callback and flag disagree");
     check_replay(log, &callback_outcome, |s| matches!(s, ReceiveSession::MaybeInputsOwned { .. }));
 
-    if rare(u)?
-        && let Ok(transition) = state.apply_broadcast_suitability(min_fee_rate, suitable)
-    {
+    if rare(u)? {
+        let transition = state.apply_broadcast_suitability(min_fee_rate, suitable);
         let (_, outcome) = save!(&Store::failing(log, u)?, transition);
         assert_eq!(outcome, REJECTED, "a session advanced without its storage");
     }
@@ -473,7 +472,7 @@ fn run(u: &mut Unstructured) -> arbitrary::Result<usize> {
     let (Some(state), events) = broadcast_stage(&state, &log, u)? else { return Ok(0) };
     let log = extend(&log, events);
     let foreign = foreign
-        .and_then(|f| f.apply_broadcast_suitability(None, true).ok())
+        .map(|f| f.apply_broadcast_suitability(None, true))
         .and_then(|t| advance(&foreign_log, |p| t.save(p)));
 
     let (Some(state), events) = checklist_stage!(

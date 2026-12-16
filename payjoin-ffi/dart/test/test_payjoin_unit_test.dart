@@ -151,7 +151,9 @@ void main() {
       var sender_persister = InMemorySenderPersister();
       var psbt = payjoin.originalPsbt();
       payjoin.SenderBuilder(psbt: psbt, uri: uri)
-          .buildRecommended(minFeeRateSatPerKwu: 1000)
+          .buildRecommended(
+            minFeeRate: payjoin.FeeRate.fromSatPerKwu(satPerKwu: 1000),
+          )
           .save(persister: sender_persister);
       final senderResult = payjoin.replaySenderEventLog(
         persister: sender_persister,
@@ -235,7 +237,9 @@ void main() {
       var sender_persister = InMemorySenderPersister();
       var psbt = payjoin.originalPsbt();
       var withReplyKey = payjoin.SenderBuilder(psbt: psbt, uri: uri)
-          .buildRecommended(minFeeRateSatPerKwu: 1000)
+          .buildRecommended(
+            minFeeRate: payjoin.FeeRate.fromSatPerKwu(satPerKwu: 1000),
+          )
           .save(persister: sender_persister);
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = cancelTransition.save(persister: sender_persister);
@@ -278,7 +282,9 @@ void main() {
       var sender_persister = InMemorySenderPersisterAsync();
       var psbt = payjoin.originalPsbt();
       var withReplyKey = await payjoin.SenderBuilder(psbt: psbt, uri: uri)
-          .buildRecommended(minFeeRateSatPerKwu: 1000)
+          .buildRecommended(
+            minFeeRate: payjoin.FeeRate.fromSatPerKwu(satPerKwu: 1000),
+          )
           .saveAsync(persister: sender_persister);
       var cancelTransition = withReplyKey.cancel();
       var pendingFallback = await cancelTransition.saveAsync(
@@ -348,7 +354,9 @@ void main() {
       var sender_persister = InMemorySenderPersisterAsync();
       var psbt = payjoin.originalPsbt();
       await payjoin.SenderBuilder(psbt: psbt, uri: uri)
-          .buildRecommended(minFeeRateSatPerKwu: 1000)
+          .buildRecommended(
+            minFeeRate: payjoin.FeeRate.fromSatPerKwu(satPerKwu: 1000),
+          )
           .saveAsync(persister: sender_persister);
       final senderResult = await payjoin.replaySenderEventLogAsync(
         persister: sender_persister,

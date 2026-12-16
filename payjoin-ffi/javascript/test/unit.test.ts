@@ -107,6 +107,30 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
         });
     });
 
+    describe(`[${name}] Fee rate tests`, () => {
+        test("units agree", () => {
+            const perVb = payjoin.FeeRate.fromSatPerVb(2n);
+            assert.strictEqual(perVb.toSatPerKwu(), 500n);
+            assert.strictEqual(
+                payjoin.FeeRate.fromSatPerKwu(500n).toSatPerVbCeil(),
+                2n,
+            );
+        });
+
+        test("rate below one sat/vB", () => {
+            const rate = payjoin.FeeRate.fromSatPerKwu(25n);
+            assert.strictEqual(rate.toSatPerKwu(), 25n);
+            assert.strictEqual(rate.toSatPerVbCeil(), 1n);
+        });
+
+        test("out of range", () => {
+            assert.throws(
+                () => payjoin.FeeRate.fromSatPerVb(18446744073709551615n),
+                /FeeRateOutOfRange/,
+            );
+        });
+    });
+
     describe(`[${name}] Persistence tests`, () => {
         test("receiver persistence", () => {
             const persister = new InMemoryReceiverPersister();
@@ -178,7 +202,7 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
 
             const senderPersister = new InMemorySenderPersister();
             const withReplyKey = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
-                .buildRecommended(BigInt(1000))
+                .buildRecommended(payjoin.FeeRate.fromSatPerKwu(1000n))
                 .save(senderPersister);
 
             assert.ok(withReplyKey, "Sender should be created successfully");
@@ -254,7 +278,7 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
 
             const senderPersister = new InMemorySenderPersister();
             const withReplyKey = new payjoin.SenderBuilder(ORIGINAL_PSBT, uri)
-                .buildRecommended(BigInt(1000))
+                .buildRecommended(payjoin.FeeRate.fromSatPerKwu(1000n))
                 .save(senderPersister);
 
             const cancelTransition = withReplyKey.cancel();
@@ -301,7 +325,7 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 ORIGINAL_PSBT,
                 uri,
             )
-                .buildRecommended(BigInt(1000))
+                .buildRecommended(payjoin.FeeRate.fromSatPerKwu(1000n))
                 .saveAsync(senderPersister);
 
             const cancelTransition = withReplyKey.cancel();
@@ -374,7 +398,7 @@ function runUnitTests(name: string, payjoin: typeof nodejsPayjoin) {
                 ORIGINAL_PSBT,
                 uri,
             )
-                .buildRecommended(BigInt(1000))
+                .buildRecommended(payjoin.FeeRate.fromSatPerKwu(1000n))
                 .saveAsync(senderPersister);
 
             assert.ok(withReplyKey, "Sender should be created successfully");
