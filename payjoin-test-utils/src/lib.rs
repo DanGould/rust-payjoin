@@ -11,6 +11,8 @@ use tracing_subscriber::{EnvFilter, FmtSubscriber};
 #[cfg(feature = "v2")]
 pub mod fault_relay;
 #[cfg(feature = "v2")]
+pub mod relay_scenarios;
+#[cfg(feature = "v2")]
 pub mod rfc9458;
 #[cfg(feature = "v2")]
 pub mod v2;
