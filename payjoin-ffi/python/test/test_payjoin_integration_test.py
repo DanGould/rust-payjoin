@@ -351,11 +351,17 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         recv_persister: InMemoryReceiverPersister,
         ohttp_relay: str,
     ) -> Initialized:
-        pq_builder = ReceiverBuilder(
+        builder = ReceiverBuilder(
             address=address, directory=directory, ohttp_keys=ohttp_keys
-        ).post_quantum()
-        self.assertIsNotNone(pq_builder)
-        request: RequestResponse = pq_builder.create_key_request(ohttp_relay)
+        )
+        request: RequestResponse = builder.create_pq_config_request(ohttp_relay)
+        response = await self.post(request.request)
+        pq_ohttp_keys = builder.process_pq_config_response(
+            response.content, request.client_response
+        )
+        assert pq_ohttp_keys is not None
+        pq_builder = builder.with_post_quantum(pq_ohttp_keys)
+        request = pq_builder.create_key_request(ohttp_relay)
         response = await self.post(request.request)
         step = pq_builder.process_key_response(
             response.content, request.client_response

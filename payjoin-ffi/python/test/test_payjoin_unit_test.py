@@ -89,19 +89,29 @@ class TestPostQuantum(unittest.TestCase):
             payjoin.OhttpKeys.decode(ohttp_keys),
         )
 
-    def test_post_quantum_needs_a_post_quantum_configuration(self):
-        self.assertIsNone(self.receiver_builder(OHTTP_KEYS).post_quantum())
-        self.assertIsNotNone(self.receiver_builder(config_list()).post_quantum())
+    def test_pq_ohttp_keys_come_from_a_config_list(self):
+        self.assertIsNone(payjoin.pq_ohttp_keys_from_config_list(OHTTP_KEYS))
+        pq_ohttp_keys = payjoin.pq_ohttp_keys_from_config_list(config_list())
+        assert pq_ohttp_keys is not None
+        decoded = payjoin.PqOhttpKeys.decode(pq_ohttp_keys.encode())
+        self.assertEqual(decoded.encode(), pq_ohttp_keys.encode())
+        # The same list decodes as the directory's classic keys.
+        self.receiver_builder(config_list())
 
     def test_retry_carries_the_error(self):
-        pq_builder = self.receiver_builder(config_list()).post_quantum()
-        assert pq_builder is not None
+        pq_ohttp_keys = payjoin.pq_ohttp_keys_from_config_list(config_list())
+        assert pq_ohttp_keys is not None
+        pq_builder = self.receiver_builder(OHTTP_KEYS).with_post_quantum(pq_ohttp_keys)
         request = pq_builder.create_key_request("https://example.com")
         step = pq_builder.process_key_response(bytes(1), request.client_response)
         self.assertTrue(step.is_RETRY())
         self.assertTrue(step.inner.is_ohttp_decapsulation_failure())
         # The builder is still there to ask again.
         pq_builder.create_key_request("https://example.com")
+
+    def test_stored_builder_cannot_offer_the_layer_again(self):
+        self.assertTrue(hasattr(payjoin.ReceiverBuilder, "with_post_quantum"))
+        self.assertFalse(hasattr(payjoin.PqReadyReceiverBuilder, "with_post_quantum"))
 
 
 class TestClassifyReceiverTx(unittest.TestCase):

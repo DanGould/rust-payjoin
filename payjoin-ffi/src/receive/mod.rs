@@ -12,7 +12,7 @@ use payjoin::persist::{MaybeFatalTransition, NextStateTransition};
 
 use crate::error::ForeignError;
 pub use crate::error::{FfiValidationError, ImplementationError, SerdeJsonError};
-use crate::ohttp::OhttpKeys;
+use crate::ohttp::{OhttpKeys, PqOhttpKeys};
 use crate::receive::error::{ReceiverPersistedError, ReceiverReplayError};
 use crate::uri::error::FeeRateError;
 use crate::validation::{
@@ -547,10 +547,15 @@ impl InitialReceiveTransition {
     }
 }
 
-/// Holds the post-quantum OHTTP key configuration of the [`OhttpKeys`] it was made with until
-/// [`ReceiverBuilder::post_quantum`] uses it.
+/// A builder for a BIP 77 (v2) receiver session.
+///
+/// It takes the address to be paid, the directory the session runs over and that directory's
+/// OHTTP keys, and [`ReceiverBuilder::build`] makes a classic session. To offer BIP 77's
+/// post-quantum layer instead, pass the directory's [`PqOhttpKeys`] to
+/// [`ReceiverBuilder::with_post_quantum`], which leads to a [`PqReadyReceiverBuilder`] once the
+/// receiver's key message is stored.
 #[derive(Clone, Debug, uniffi::Object)]
-pub struct ReceiverBuilder(payjoin::receive::v2::ReceiverBuilder, Option<payjoin::PqOhttpKeys>);
+pub struct ReceiverBuilder(payjoin::receive::v2::ReceiverBuilder);
 
 /// Primitive representation of a transaction output for the FFI boundary.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, uniffi::Record)]
@@ -683,27 +688,24 @@ impl ReceiverBuilder {
         let parsed_address = payjoin::bitcoin::Address::from_str(address.as_str())
             .map_err(BuildReceiverError::from)?
             .assume_checked();
-        let ohttp_keys = Arc::unwrap_or_clone(ohttp_keys);
-        let pq_ohttp_keys = ohttp_keys.1.clone();
         Ok(Self(
             payjoin::receive::v2::ReceiverBuilder::new(
                 parsed_address,
                 directory,
-                ohttp_keys.into(),
+                Arc::unwrap_or_clone(ohttp_keys).into(),
             )
             .map_err(BuildReceiverError::from)?,
-            pq_ohttp_keys,
         ))
     }
 
     pub fn with_amount(&self, amount_sats: u64) -> Result<Self, FfiValidationError> {
         let amount = validate_amount_sat(amount_sats)?;
-        Ok(Self(self.0.clone().with_amount(amount), self.1.clone()))
+        Ok(Self(self.0.clone().with_amount(amount)))
     }
 
     pub fn with_expiration(&self, expiration_secs: u64) -> Result<Self, FfiValidationError> {
         let expiration = validate_expiration_secs(expiration_secs)?;
-        Ok(Self(self.0.clone().with_expiration(expiration), self.1.clone()))
+        Ok(Self(self.0.clone().with_expiration(expiration)))
     }
 
     /// Set the maximum effective fee rate the receiver is willing to pay for their own input/output contributions
@@ -713,21 +715,52 @@ impl ReceiverBuilder {
     ) -> Result<Self, FeeRateError> {
         let fee_rate = FeeRate::from_sat_per_vb(max_effective_fee_rate_sat_per_vb)
             .ok_or_else(|| FeeRateError::overflow(max_effective_fee_rate_sat_per_vb))?;
-        Ok(Self(self.0.clone().with_max_fee_rate(fee_rate), self.1.clone()))
+        Ok(Self(self.0.clone().with_max_fee_rate(fee_rate)))
     }
 
-    /// Offer BIP 77's post-quantum layer in this session.
+    /// Construct an OHTTP encapsulated request for the directory's key configuration list, to
+    /// learn whether it offers post-quantum OHTTP.
     ///
-    /// Returns `None` if the [`OhttpKeys`] this builder was made with have no post-quantum
-    /// configuration, because the directory offers none or because they were not decoded from its
-    /// key configuration list. The session can then only be built classic.
+    /// The request goes over classic OHTTP to the keys this builder was given and names nothing
+    /// specific to the session. Pass the response to
+    /// [`ReceiverBuilder::process_pq_config_response`].
+    pub fn create_pq_config_request(
+        &self,
+        ohttp_relay: String,
+    ) -> Result<RequestResponse, ReceiverCreateRequestError> {
+        self.0
+            .create_pq_config_request(ohttp_relay)
+            .map(|(req, ctx)| RequestResponse {
+                request: req.into(),
+                client_response: Arc::new(ctx.into()),
+            })
+            .map_err(Into::into)
+    }
+
+    /// Process the directory's key configuration list.
+    ///
+    /// Returns the keys to pass to [`ReceiverBuilder::with_post_quantum`], or `None` if the
+    /// directory offers no post-quantum configuration, in which case the session can only be
+    /// classic.
+    pub fn process_pq_config_response(
+        &self,
+        body: &[u8],
+        ctx: &ClientResponse,
+    ) -> Result<Option<Arc<PqOhttpKeys>>, ReceiverError> {
+        self.0
+            .process_pq_config_response(body, ctx.into())
+            .map(|keys| keys.map(|keys| Arc::new(keys.into())))
+            .map_err(|e| ReceiverError::Protocol(Arc::new(e.into())))
+    }
+
+    /// Offer BIP 77's post-quantum layer in this session, committing the receiver key in the
+    /// Payjoin URI to a fresh ML-KEM-768 key and to the directory's post-quantum configuration.
     ///
     /// The returned [`PqReceiverBuilder`] stores the receiver's key message at the directory and
-    /// then gives back a builder for the session. Senders that don't use the layer can still pay
-    /// its Payjoin URI.
-    pub fn post_quantum(&self) -> Option<Arc<PqReceiverBuilder>> {
-        let pq_ohttp_keys = self.1.clone()?;
-        Some(Arc::new(PqReceiverBuilder(self.0.clone().with_post_quantum(pq_ohttp_keys))))
+    /// then gives back a [`PqReadyReceiverBuilder`] for the session. Senders that don't use the
+    /// layer can still pay its Payjoin URI. A session built without this call is classic.
+    pub fn with_post_quantum(&self, pq_ohttp_keys: &PqOhttpKeys) -> PqReceiverBuilder {
+        PqReceiverBuilder(self.0.clone().with_post_quantum(pq_ohttp_keys.0.clone()))
     }
 
     pub fn build(&self) -> InitialReceiveTransition {
@@ -738,7 +771,7 @@ impl ReceiverBuilder {
 /// A receiver session that offers BIP 77's post-quantum layer, before its key message is stored
 /// at the directory.
 ///
-/// Returned by [`ReceiverBuilder::post_quantum`]. Nothing is persisted until a session is built,
+/// Returned by [`ReceiverBuilder::with_post_quantum`]. Nothing is persisted until a session is built,
 /// so an interrupted exchange starts over with a new [`ReceiverBuilder`].
 #[derive(Clone, Debug, uniffi::Object)]
 pub struct PqReceiverBuilder(payjoin::receive::v2::PqReceiverBuilder);
@@ -834,7 +867,7 @@ impl PqReadyReceiverBuilder {
 }
 
 impl From<payjoin::receive::v2::ReceiverBuilder> for ReceiverBuilder {
-    fn from(value: payjoin::receive::v2::ReceiverBuilder) -> Self { Self(value, None) }
+    fn from(value: payjoin::receive::v2::ReceiverBuilder) -> Self { Self(value) }
 }
 
 impl From<ReceiverBuilder> for payjoin::receive::v2::ReceiverBuilder {
