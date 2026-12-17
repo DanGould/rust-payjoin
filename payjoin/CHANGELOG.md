@@ -1,5 +1,173 @@
 # Payjoin Changelog
 
+## 1.4.0
+
+- `io` now uses aws-lc-rs instead of ring when no rustls `CryptoProvider`
+  is installed, preferring the hybrid post-quantum X25519MLKEM768 key
+  exchange. Building it needs a C compiler and, on some targets, CMake.
+
+### Bug Fixes
+
+- `WantsInputs::try_preserving_privacy` compares candidates against the
+  receiver output's value after the contribution. It used the value
+  before, so when the receiver output was the smaller one it could pick
+  a candidate that does not avoid UIH2.
+- Accept URIs that mark the payjoin parameters as required with `req-pj` or
+  `req-pjos`. BIP 321 lets a URI require any parameter the payer must
+  understand, and payjoin understands both, but they were rejected as unknown
+  required parameters. Any other unknown `req-` parameter is still rejected.
+- Match URI keys case-insensitively, as BIP 321 requires. Upper-case keys used
+  to be ignored, so a URI with `PJ=` did not request payjoin and one with
+  `AMOUNT=` parsed without an amount. Both are read now.
+- A `PjUri` parsed from a string prints that string unchanged. It used to be
+  rebuilt from the parameters payjoin reads, which dropped any other parameter
+  such as `lightning` or `sp`. `PjUri::set_amount` still rebuilds the URI and
+  drops them.
+- `WantsInputs::contribute_inputs` draws each insertion index from the
+  inputs present so far. It drew from the inputs before the call, so
+  when contributing several inputs the later ones could only land among
+  the first positions, skewing the input order.
+- `Receiver<WantsFeeRange>::apply_fee_range` returns an error instead of
+  overflowing when heavy receiver inputs at a high fee rate push the fee
+  past the range of an amount. Each input weight and fee rate could be
+  valid on its own while their product panicked in debug builds or
+  wrapped to a tiny fee in release builds.
+- Reporting a fee above the receiver's maximum fee rate no longer
+  overflows while computing the proposed rate for a fee that large.
+- Fix `Receiver<WantsInputs>::contribute_inputs` crediting a second
+  contribution to fees instead of the change output, so splitting the
+  receiver's inputs across calls lost funds to the miner and could
+  reject a smaller later batch as below the minimum.
+- Reject a drain script that a sender output carries. It let the change
+  index resolve to that sender output, crediting the receiver's change to
+  the sender and then panicking in `apply_fee_range`.
+- Keep inputs contributed through `contribute_inputs` unsigned in the
+  proposal. A `scriptSig` or witness left on the `TxIn` could make the
+  proposal fail to parse or stop matching the persisted session.
+- Stop `io::Error` from repeating a wrapped error's message in its source
+  chain. `Display` now describes the failure and `source()` carries the
+  underlying cause, so a chain-aware printer such as anyhow's `{:#}`
+  reports the cause once instead of twice (#2093).
+- A directory response that fails OHTTP decapsulation is now a transient
+  error instead of a fatal one. The OHTTP relay can return such a response
+  in place of the directory's, so a relay could close a sender session or
+  move a receiver session to its fallback. A response that decapsulates
+  but is not valid binary HTTP is still fatal.
+- `OhttpKeys::decode` refuses a key configuration whose KEM is not
+  DHKEM(secp256k1, HKDF-SHA256). In a build with the `ohttp` crate's
+  ML-KEM support on, such as one that also links `payjoin-mailroom`, an
+  ML-KEM-768 configuration used to decode, and then `to_bytes` and
+  `Display` panicked.
+- The sender rejects a proposal in which an input contributed by the
+  receiver is not finalized. A final script field that is present but empty
+  no longer counts as finalized.
+- `Receiver<WantsOutputs>::replace_receiver_outputs` rejects a
+  replacement output identical to the output the sender designated for
+  its fee contribution. The sender's contribution could otherwise be
+  taken from the receiver's copy instead of the sender's output.
+- Fix `Url::parse_host` for some stray correctness bugs that may have
+  parsed some urls incorrectly by switching from using our hand-rolled
+  url parser to be replaced with rust's own `core::net::Ipv4Addr/Ipv6Addr`.
+- The sender rejects a proposal in which an input contributed by the
+  receiver carries UTXO information that contradicts the outpoint it
+  spends: a `non_witness_utxo` whose txid differs from the outpoint, or a
+  `witness_utxo` that differs from the output of the `non_witness_utxo`.
+  An input that carries only a `witness_utxo` is accepted as before.
+- The sender computes the fees of the Original PSBT and of the proposal
+  from the same previous outputs its weight checks read, with checked
+  arithmetic, so the absolute fee, the fee contribution and the fee rate
+  checks agree on every spent value.
+
+### Dependencies
+
+- Upgrade `bitcoin_uri` from 0.1 to 0.2, which parses BIP 321 URIs. The `Uri`
+  and `PjUri` API is unchanged.
+
+### Stricter URI Parsing
+
+- Some URIs that parsed before are now rejected under BIP 321's rules. Code
+  that relied on them parsing could see this as a breaking change, though it
+  is unlikely that anyone depends on it:
+  - A repeated `amount`, `label`, `message` or `pop` is an error, including
+    the same key in another case (`amount=1&AMOUNT=1`). The last value used to
+    win, and a key in another case was ignored.
+  - `pj` or `pjos` repeated in another case (`pj=...&PJ=...`) is an error, as
+    repeating them in the same case already was.
+  - An address parameter (`bc`, `tb` or `bcrt`) whose value is not a segwit
+    address of the network its key names, such as `bc=tb1...`, is an error.
+    These parameters used to be ignored.
+- `PjUri::set_amount` now leaves out a `label` or `message` that is not valid
+  UTF-8, where it used to keep the raw value.
+
+### Features
+
+- Add `io::Error::is_directory_response_error`. It returns `true` when the
+  payjoin directory answered a request for its OHTTP keys, but with an
+  error status, a body that is too large, or keys that do not decode. For
+  an `https` directory the OHTTP relay only tunnels TLS to the directory,
+  so an application can blame the directory rather than the relay.
+- `io::fetch_ohttp_keys` no longer follows a redirect from an `https`
+  directory to an `http` URL, where the OHTTP relay could change the
+  response.
+- Add `is_ohttp_decapsulation_failure` to `send::v2::DecapsulationError`,
+  `send::ResponseError`, `send::ValidationError` and
+  `receive::ProtocolError`. It returns `true`
+  when the directory's response failed OHTTP decapsulation or was not the
+  size of an encapsulated response. The OHTTP relay may have produced such
+  a response, so an application can try another OHTTP relay right away.
+
+### Action Required
+
+- `io` no longer enables reqwest's ring provider. Applications whose own
+  reqwest or rustls clients relied on it should install a provider at
+  startup, e.g. `rustls::crypto::aws_lc_rs::default_provider().install_default()`.
+
+### API Additions
+
+- Add `OhttpKeysError::UnsupportedKem`, the error `OhttpKeys::decode`
+  returns for a key configuration whose KEM is not DHKEM(secp256k1,
+  HKDF-SHA256). `decode` checks the KEM before decoding, so it returns
+  this error whichever KEMs the `ohttp` crate was built with.
+- Add BIP 77's post-quantum layer to the `v2` receiver, for callers
+  that ask for it. `ReceiverBuilder::create_pq_config_request` and
+  `ReceiverBuilder::process_pq_config_response` learn whether the
+  directory offers a post-quantum OHTTP key configuration,
+  `PqOhttpKeys`. `ReceiverBuilder::with_post_quantum` gives the
+  session a fresh receiver key, tweaked to commit to it and to a fresh
+  ML-KEM-768 key, and returns a `PqReceiverBuilder`, which stores the
+  receiver's key message at the directory and then gives back the
+  session's initial state transition in a `PqKeyPostStep`. The amount,
+  expiration and maximum fee rate are set on the `ReceiverBuilder`
+  before `with_post_quantum`. A session that offers the
+  layer still accepts and answers classic BIP 77 messages, and refuses
+  a plaintext BIP 78 Original PSBT and closes.
+- Add BIP 77's post-quantum layer to the `v2` sender, for callers that
+  ask for it. Two steps fetch the keys of a receiver whose URI offers
+  the layer, before a session exists: `send::v2::PqConfigFetch` asks
+  the directory for the configurations it lists and returns the second
+  step, `send::v2::PqKeyFetch`, which fetches the receiver's key
+  message and checks it against the URI, with the outcome in a
+  `PqKeyFetchStep`. `SenderBuilder::with_pq_keys` takes the
+  resulting `PqKeys`, and every message of the session it builds
+  carries the ML-KEM-768 layer. A sender that does not call it pays a
+  URI that offers the layer as classic BIP 77.
+- A session that uses the post-quantum layer sends nested requests of
+  9728 bytes and gets responses of 8320, where classic ones are 8192
+  bytes each, so a relay or HTTP client that caps messages at 8192
+  bytes fails it. A post-quantum Message A carries the Original PSBT in
+  BIP 174 binary form, where a classic one carries it in base64.
+  Classic sessions keep their sizes and format.
+- Add `directory::PQ_ENCAPSULATED_REQUEST_BYTES` and
+  `directory::PQ_ENCAPSULATED_RESPONSE_BYTES`, the sizes of a
+  nested post-quantum OHTTP request and response.
+
+### Documentation
+
+- Point the crate docs at the v2 entry points, move the integration
+  examples into them, add `Uri` and `PjUri` parsing examples, dedupe the
+  OHTTP privacy warning, and link the v2 sender typestates to `Sender`
+  (#1956, #1961, #1962, #1964, #1957)
+
 ## 1.3.0
 
 This release changes how a receiver learns which transaction resolved its
