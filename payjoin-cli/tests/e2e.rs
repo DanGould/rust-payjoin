@@ -1654,10 +1654,9 @@ mod e2e {
             let directory = &services.directory_url();
             // A relay that forwards to a working relay until the receiver
             // prints its URI, and then closes every connection, open or new,
-            // so the receiver's poll fails. The receiver reads the
-            // directory's key configuration list and stores its key message
-            // through a relay before its session exists. Holding the listener
-            // keeps another process from taking the port.
+            // so the receiver's poll fails. The receiver stores its key
+            // message through a relay before its session exists. Holding the
+            // listener keeps another process from taking the port.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let relay = format!("http://{}", listener.local_addr()?);
             let upstream = services.ohttp_relay_url().trim_start_matches("http://").to_owned();
