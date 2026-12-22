@@ -73,4 +73,22 @@ mod relay_faults {
         init_tracing();
         relay_scenarios::slow_relay_is_not_abandoned(start_receiver).await
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receiver_keeps_a_session_on_one_relay() -> Result<(), BoxSendSyncError> {
+        init_tracing();
+        relay_scenarios::session_stays_on_one_relay(start_receiver).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receiver_sessions_start_at_different_relays() -> Result<(), BoxSendSyncError> {
+        init_tracing();
+        relay_scenarios::sessions_spread_over_relays(start_receiver).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receiver_avoids_a_relay_on_the_directory_host() -> Result<(), BoxSendSyncError> {
+        init_tracing();
+        relay_scenarios::relay_on_directory_host_is_not_used(start_receiver).await
+    }
 }
