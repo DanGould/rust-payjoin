@@ -493,9 +493,17 @@ impl PsbtContext {
         Ok(())
     }
 
-    /// Restore Original PSBT utxos that the receiver stripped.
-    /// The BIP78 spec requires utxo information to be removed, but many wallets
-    /// require it to be present to sign.
+    /// Restore on the sender's inputs the Original PSBT fields a signer may need.
+    ///
+    /// BIP 78 has the receiver remove UTXO information from them, a receiver may drop other
+    /// fields such as the taproot leaf scripts, and the sender itself strips key paths, the
+    /// taproot internal key and merkle root and the proprietary and unknown fields before
+    /// sending, but many wallets need them present to sign. Signatures are not restored: the
+    /// sender signs the proposal anew.
+    ///
+    /// Proprietary and unknown fields come back exactly as the sender's wallet wrote them for
+    /// the Original PSBT. A wallet that binds such a field to the Original's transaction ID has
+    /// to refresh it, since the proposal is another transaction.
     fn restore_original_utxos(&self, proposal: &mut Psbt) -> InternalResult<()> {
         let mut original_inputs = self.original_psbt.input_pairs().peekable();
         let proposal_inputs =
@@ -509,7 +517,11 @@ impl PsbtContext {
                     proposed_psbtin.bip32_derivation = original.psbtin.bip32_derivation.clone();
                     proposed_psbtin.tap_internal_key = original.psbtin.tap_internal_key;
                     proposed_psbtin.tap_key_origins = original.psbtin.tap_key_origins.clone();
+                    proposed_psbtin.tap_scripts = original.psbtin.tap_scripts.clone();
+                    proposed_psbtin.tap_merkle_root = original.psbtin.tap_merkle_root;
                     proposed_psbtin.witness_script = original.psbtin.witness_script.clone();
+                    proposed_psbtin.proprietary = original.psbtin.proprietary.clone();
+                    proposed_psbtin.unknown = original.psbtin.unknown.clone();
                     original_inputs.next();
                 }
             }
@@ -854,6 +866,55 @@ mod test {
         assert_eq!(payjoin_proposal.inputs[0].witness_utxo, Some(prev_txout));
         assert_eq!(payjoin_proposal.inputs[0].tap_internal_key, Some(x_only));
         assert_eq!(payjoin_proposal.inputs[0].witness_script, Some(payee));
+        Ok(())
+    }
+
+    /// A script-path taproot input and an input with fields this crate doesn't know get back
+    /// what the sender's signer needs, whether the receiver dropped it or it was never sent.
+    #[test]
+    fn restore_original_utxos_restores_tap_scripts_and_unknowns() -> Result<(), BoxError> {
+        use bitcoin::psbt::raw;
+        use bitcoin::taproot::LeafVersion;
+
+        let mut original_psbt = PARSED_ORIGINAL_PSBT.clone();
+        let mut payjoin_proposal = PARSED_PAYJOIN_PROPOSAL.clone();
+        let payee = original_psbt.unsigned_tx.output[1].script_pubkey.clone();
+        let (_, pk) = SECP256K1.generate_keypair(&mut bitcoin::key::rand::thread_rng());
+        let x_only = pk.x_only_public_key().0;
+        let leaf = (payee.clone(), LeafVersion::TapScript);
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, payee.clone())?
+            .finalize(SECP256K1, x_only)
+            .expect("a one-leaf tree finalizes");
+        let control_block = spend_info.control_block(&leaf).expect("the leaf is in the tree");
+        let unknown_key = raw::Key { type_value: 0xf0, key: vec![1, 2, 3] };
+        let proprietary_key =
+            raw::ProprietaryKey { prefix: b"wallet".to_vec(), subtype: 7, key: vec![4, 5] };
+
+        let input = &mut original_psbt.inputs[0];
+        input.tap_scripts.insert(control_block.clone(), leaf.clone());
+        input.tap_merkle_root = spend_info.merkle_root();
+        input.unknown.insert(unknown_key.clone(), vec![6]);
+        input.proprietary.insert(proprietary_key.clone(), vec![8]);
+        let psbt_ctx = PsbtContextBuilder::new(original_psbt, payee, None)
+            .build(OutputSubstitution::Disabled)?;
+        // The sender strips some of these before sending, and a receiver may drop the rest.
+        clear_unneeded_fields(&mut payjoin_proposal);
+        payjoin_proposal.inputs[0].tap_scripts.clear();
+        let receiver_key = raw::Key { type_value: 0xf1, key: vec![9] };
+        payjoin_proposal.inputs[1].unknown.insert(receiver_key.clone(), vec![10]);
+
+        psbt_ctx.restore_original_utxos(&mut payjoin_proposal)?;
+        let restored = &payjoin_proposal.inputs[0];
+        assert_eq!(restored.tap_scripts.get(&control_block), Some(&leaf));
+        assert_eq!(restored.tap_merkle_root, spend_info.merkle_root());
+        assert_eq!(restored.unknown.get(&unknown_key), Some(&vec![6]));
+        assert_eq!(restored.proprietary.get(&proprietary_key), Some(&vec![8]));
+        // The receiver's input keeps what the receiver sent and gets nothing of the sender's.
+        let receiver_input = &payjoin_proposal.inputs[1];
+        assert_eq!(receiver_input.unknown, [(receiver_key, vec![10])].into_iter().collect());
+        assert!(receiver_input.tap_scripts.is_empty());
+        assert!(receiver_input.proprietary.is_empty());
         Ok(())
     }
 

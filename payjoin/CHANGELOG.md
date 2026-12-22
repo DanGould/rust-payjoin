@@ -174,6 +174,11 @@ Selected Improvements:
 - The sender rejects a proposal in which an input contributed by the
   receiver is not finalized. A final script field that is present but empty
   no longer counts as finalized (#2063)
+- The sender restores `tap_scripts`, `tap_merkle_root` and the unknown
+  and proprietary fields of its own inputs on the Payjoin proposal, as
+  it already restored key paths and UTXO data. A signer that spends a
+  taproot script path, or that reads its own PSBT fields, found them
+  missing from the proposal
 - A directory response that fails OHTTP decapsulation is now a transient
   error instead of a fatal one. The OHTTP relay can return such a response
   in place of the directory's, so a relay could close a sender session or
