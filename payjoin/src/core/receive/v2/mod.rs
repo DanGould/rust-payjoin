@@ -657,6 +657,15 @@ impl Receiver<PendingFallback> {
 }
 
 impl<S: HasFallbackTx> Receiver<S> {
+    /// Returns whether the sender's Message A used BIP 77's post-quantum layer, so the
+    /// session's replies are post-quantum.
+    ///
+    /// A session that offers the layer still answers a classic Message A. A receiver that
+    /// requires the layer can, when this returns `false`, [`cancel`](Self::cancel) the session
+    /// and broadcast [`Receiver<PendingFallback>::fallback_tx`] before posting the Payjoin
+    /// proposal.
+    pub fn is_post_quantum(&self) -> bool { self.session_context.pq_reply_key.is_some() }
+
     /// Cancel the Payjoin session and return pending fallback handling.
     ///
     /// Returns a [`NextStateTransition`] that, once successfully persisted, yields a
@@ -1392,14 +1401,6 @@ pub struct MaybeInputsOwned {
 /// [`Receiver<MaybeInputsOwned>::inputs_owned_checklist`] and
 /// [`Receiver<MaybeInputsOwned>::apply_inputs_owned_checklist`].
 impl Receiver<MaybeInputsOwned> {
-    /// Returns whether the sender's Message A used BIP 77's post-quantum layer, so the
-    /// session's replies are post-quantum.
-    ///
-    /// A session that offers the layer still answers a classic Message A. A receiver that
-    /// requires the layer can, when this returns `false`, [`cancel`](Self::cancel) the session
-    /// and broadcast [`Receiver<PendingFallback>::fallback_tx`] instead of contributing inputs.
-    pub fn is_post_quantum(&self) -> bool { self.session_context.pq_reply_key.is_some() }
-
     /// Extract the transaction from the Original PSBT.
     ///
     /// Broadcasting it from here bypasses the session: the event log never learns that
@@ -4193,6 +4194,37 @@ pub mod test {
         match replay_event_log(&restored)?.0 {
             ReceiveSession::MaybeInputsOwned(replayed) => assert!(replayed.is_post_quantum()),
             other => panic!("replay reached {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// A state past `MaybeInputsOwned` still tells whether the sender used the post-quantum layer,
+    /// live and when the session is replayed through serde from its event log.
+    #[test]
+    fn later_state_tells_post_quantum() -> Result<(), BoxError> {
+        let (gateway, builder) = pq_builder();
+        for (key_message, expected) in [(Some(builder.key_message.as_slice()), true), (None, false)]
+        {
+            let session_context = builder.session_context.clone();
+            let message_a = sender_message_a(&gateway, &session_context, key_message)?;
+            let (maybe_inputs_owned, persister) =
+                receive_message_a(&gateway, session_context, &message_a)?;
+            let outputs_unknown = maybe_inputs_owned
+                .check_inputs_not_owned(&mut |_| Ok(false))
+                .save(&persister)?
+                .check_no_inputs_seen_before(&mut |_| Ok(false))
+                .save(&persister)?;
+            assert_eq!(outputs_unknown.is_post_quantum(), expected);
+
+            let restored = InMemoryPersister::<SessionEvent>::default();
+            for event in persister.load()? {
+                restored.save_event(serde_json::from_str(&serde_json::to_string(&event)?)?)?;
+            }
+            match replay_event_log(&restored)?.0 {
+                ReceiveSession::OutputsUnknown(replayed) =>
+                    assert_eq!(replayed.is_post_quantum(), expected),
+                other => panic!("replay reached {other:?}"),
+            }
         }
         Ok(())
     }
