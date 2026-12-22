@@ -24,3 +24,4 @@ lib/test_utils.dart
 
 # Tests require the broader Rust workspace + bitcoind to run
 test/
+dart_test.yaml

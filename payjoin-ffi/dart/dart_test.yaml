@@ -1,0 +1,4 @@
+# Each test file runs in its own isolate, and the native library calls back
+# into whichever isolate last registered a callback interface. Two files that
+# both use one, such as a session persister, crash if they run together.
+concurrency: 1
