@@ -227,8 +227,12 @@ where
 /// Every relay answers only after [`POLL_HOLD`] plus one second, as relays
 /// do when the directory holds a poll for the whole time BIP 77 allows and
 /// the answer then crosses the network. The receiver must wait for the
-/// answer: hanging up early means it treats a healthy relay as dead whenever
+/// answer: giving up early means it treats a healthy relay as dead whenever
 /// no message is waiting.
+///
+/// A receiver gives up by hanging up, or by sending its next request before
+/// the answer comes. Some HTTP clients leave the connection of a request that
+/// timed out open, so a hang-up alone would miss those.
 ///
 /// Catches a relay timeout at or under the directory's poll hold.
 pub async fn slow_relay_is_not_abandoned<F, Fut, G>(start: F) -> Result<(), BoxSendSyncError>
@@ -248,22 +252,26 @@ where
 
     let deadline = delay * 2 + Duration::from_secs(10);
     let answered = wait_for(deadline, || {
+        let unanswered: usize = bench.relays.iter().map(|r| r.unanswered_since(slowed)).sum();
         let hung_up = bench
             .relays
             .iter()
             .flat_map(FaultRelay::exchanges)
             .find(|e| e.at >= slowed && matches!(e.outcome, Outcome::ClientHungUp(_)));
         if let Some(e) = hung_up {
-            return Some(Err(e.outcome));
+            return Some(Err(format!("{:?}", e.outcome)));
         }
-        bench.relays.iter().any(|r| r.forwarded_since(slowed) > 0).then_some(Ok(()))
+        if bench.relays.iter().any(|r| r.forwarded_since(slowed) > 0) {
+            return Some(Ok(()));
+        }
+        (unanswered > 1).then(|| Err("it sent another request before the answer came".to_string()))
     })
     .await;
     match answered {
         Some(Ok(())) => Ok(()),
-        Some(Err(outcome)) => Err(bench.fail(format!(
-            "the receiver hung up on a relay that answers after {delay:?} ({outcome:?}); a \
-             directory may hold a poll for {POLL_HOLD:?}"
+        Some(Err(how)) => Err(bench.fail(format!(
+            "the receiver gave up on a relay that answers after {delay:?} ({how}); a directory \
+             may hold a poll for {POLL_HOLD:?}"
         ))),
         None => Err(bench.fail(format!(
             "no slowed relay answered a request within {deadline:?} (first relay used: {})",
@@ -290,5 +298,62 @@ async fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) ->
             return None;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use payjoin::persist::InMemoryPersister;
+    use payjoin::receive::v2::ReceiverBuilder;
+    use payjoin::OhttpKeys;
+    use tokio::task::JoinSet;
+
+    use super::*;
+
+    /// A receiver that moves on from a request after `patience` without
+    /// closing its connection, as `Future.timeout` in Dart does.
+    async fn start_impatient_receiver(
+        setup: ReceiverSetup,
+        patience: Duration,
+    ) -> Result<JoinSet<()>, BoxSendSyncError> {
+        let address =
+            payjoin::bitcoin::Address::from_str("tb1q6d3a2w975yny0asuvd9a67ner4nks58ff0q8g4")?
+                .assume_checked();
+        let keys = OhttpKeys::decode(&setup.ohttp_keys)?;
+        let receiver = ReceiverBuilder::new(address, setup.directory.as_str(), keys)?
+            .build()
+            .save(&InMemoryPersister::default())?;
+        // reqwest is built without a default TLS provider, and needs one
+        // installed even for plain HTTP.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut requests = JoinSet::new();
+            for relay in setup.relays.iter().cycle() {
+                let (request, _) = receiver.create_poll_request(relay.as_str()).expect("request");
+                let post = http
+                    .post(request.url)
+                    .header("Content-Type", request.content_type)
+                    .body(request.body);
+                requests.spawn(post.send());
+                let _ = tokio::time::timeout(patience, requests.join_next()).await;
+            }
+        });
+        Ok(tasks)
+    }
+
+    #[tokio::test]
+    async fn giving_up_without_hanging_up_is_caught() {
+        // Longer than the test directory holds a poll, so that the receiver
+        // works until its relays slow down.
+        let start = |setup| start_impatient_receiver(setup, Duration::from_secs(5));
+        let failure = slow_relay_is_not_abandoned(start).await.expect_err("gave up after 5 s");
+        assert!(
+            failure.to_string().contains("sent another request before the answer came"),
+            "{failure}"
+        );
     }
 }

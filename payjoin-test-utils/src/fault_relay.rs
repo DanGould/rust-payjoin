@@ -77,6 +77,7 @@ pub struct Exchange {
 struct State {
     fault: Mutex<Fault>,
     log: Mutex<Vec<Exchange>>,
+    arrivals: Mutex<Vec<Instant>>,
 }
 
 /// An OHTTP relay bound to 127.0.0.1 that injects a [`Fault`]. See the
@@ -95,7 +96,11 @@ impl FaultRelay {
         let upstream_addr = upstream_socket_addr(upstream)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let state = Arc::new(State { fault: Mutex::new(Fault::None), log: Mutex::new(Vec::new()) });
+        let state = Arc::new(State {
+            fault: Mutex::new(Fault::None),
+            log: Mutex::new(Vec::new()),
+            arrivals: Mutex::new(Vec::new()),
+        });
         let accept_state = state.clone();
         let handle = tokio::spawn(async move {
             // Owned by this task, so aborting it on drop also ends every
@@ -137,6 +142,21 @@ impl FaultRelay {
     /// `CONNECT` tunnels are not counted.
     pub fn requests_since(&self, since: Instant) -> usize {
         self.exchanges().iter().filter(|e| e.at >= since && e.outcome != Outcome::Tunnel).count()
+    }
+
+    /// Requests received at or after `since` that have no outcome yet, because
+    /// their answer is being held.
+    pub fn unanswered_since(&self, since: Instant) -> usize {
+        // Read first, so that a request answered in between is not counted.
+        let arrived = self
+            .state
+            .arrivals
+            .lock()
+            .expect("lock should not be poisoned")
+            .iter()
+            .filter(|at| **at >= since)
+            .count();
+        arrived.saturating_sub(self.requests_since(since))
     }
 
     /// When the first request answered with `fault` arrived, if one has.
@@ -208,6 +228,7 @@ async fn serve_connection(mut client: TcpStream, upstream: SocketAddr, state: Ar
         let Some(body) = read_body(&mut client, &mut buffered, &head).await else {
             return;
         };
+        state.arrivals.lock().expect("lock should not be poisoned").push(at);
         let delay = match &fault {
             Fault::None => None,
             Fault::Delay(d) => Some(*d),
