@@ -87,6 +87,8 @@ pub(crate) enum InternalCreateRequestError {
     OhttpEncapsulation(OhttpEncapsulationError),
     /// The session has expired
     Expired(Time),
+    /// A post-quantum message does not fit beside the mailbox URL in an OHTTP request
+    PqMailboxUrlTooLong,
 }
 
 impl fmt::Display for CreateRequestError {
@@ -98,6 +100,10 @@ impl fmt::Display for CreateRequestError {
             Hpke(e) => write!(f, "v2 error: {e}"),
             OhttpEncapsulation(e) => write!(f, "v2 error: {e}"),
             Expired(_expiration) => write!(f, "session expired"),
+            PqMailboxUrlTooLong => write!(
+                f,
+                "directory URL leaves no room for a post-quantum message in an OHTTP request"
+            ),
         }
     }
 }
@@ -110,7 +116,7 @@ impl error::Error for CreateRequestError {
             Url(e) => Some(e),
             Hpke(e) => Some(e),
             OhttpEncapsulation(e) => Some(e),
-            Expired(_) => None,
+            Expired(_) | PqMailboxUrlTooLong => None,
         }
     }
 }

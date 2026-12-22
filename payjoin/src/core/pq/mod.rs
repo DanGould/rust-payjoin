@@ -797,19 +797,28 @@ mod tests {
     /// A post-quantum message leaves 424 bytes of the OHTTP request for the bhttp framing and
     /// the target URL. The framing of an `https` POST takes 19 of them, or 20 when the authority
     /// and the path with its query are both longer than 63 bytes and so take a two-byte length.
-    /// The rest is for the authority, path and query.
+    /// The rest is for the authority, path and query. `request_fits` agrees with what
+    /// `ohttp_encapsulate` accepts, and a `GET` has a byte more room.
     #[test]
     fn target_url_room() {
-        use crate::ohttp::{ohttp_encapsulate, OhttpEncapsulationError, PADDED_BHTTP_REQ_BYTES};
+        use crate::ohttp::{
+            ohttp_encapsulate, request_fits, OhttpEncapsulationError, PADDED_BHTTP_REQ_BYTES,
+        };
 
         assert_eq!(PADDED_BHTTP_REQ_BYTES - PQ_PADDED_MESSAGE_BYTES, 424);
         let (_, keys) = crate::ohttp::test::gateway();
         let message = [0; PQ_PADDED_MESSAGE_BYTES];
-        let post = |authority: &str, target_len: usize| {
+        let target = |authority: &str, target_len: usize| {
             let path = "/AAAAAAAAAAAAA?q=";
             let query = "q".repeat(target_len - authority.len() - path.len());
-            let target = format!("https://{authority}{path}{query}");
-            ohttp_encapsulate(&keys, "POST", &target, Some(&message)).map(|(req, _)| req.len())
+            format!("https://{authority}{path}{query}")
+        };
+        let post = |authority: &str, target_len: usize| {
+            ohttp_encapsulate(&keys, "POST", &target(authority, target_len), Some(&message))
+                .map(|(req, _)| req.len())
+        };
+        let fits = |method: &str, authority: &str, target_len: usize| {
+            request_fits(method, &target(authority, target_len), PQ_PADDED_MESSAGE_BYTES).unwrap()
         };
         let label = "a".repeat(63);
         let longest = format!("{label}.{label}.{label}.{}:65535", &label[..57]);
@@ -820,6 +829,10 @@ mod tests {
                 matches!(post(authority, room + 1), Err(OhttpEncapsulationError::Bhttp(_))),
                 "{authority}"
             );
+            assert!(fits("POST", authority, room), "{authority}");
+            assert!(!fits("POST", authority, room + 1), "{authority}");
+            assert!(fits("GET", authority, room + 1), "{authority}");
+            assert!(!fits("GET", authority, room + 2), "{authority}");
         }
     }
 

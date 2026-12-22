@@ -33,8 +33,10 @@ Selected Improvements:
   receiver's key message at the directory and then gives back the
   session's initial state transition in a `PqKeyPostStep`. The amount,
   expiration and maximum fee rate are set on the `ReceiverBuilder`
-  before `with_post_quantum`. A session that offers the
-  layer still accepts and answers classic BIP 77 messages, and refuses
+  before `with_post_quantum`. `PqReceiverBuilder::create_key_request`
+  returns an error that says so when the directory URL is too long for
+  a post-quantum message to fit beside it in an OHTTP request. A session
+  that offers the layer still accepts and answers classic BIP 77 messages, and refuses
   a plaintext BIP 78 Original PSBT and closes (#2117, #2160)
 - Add BIP 77's post-quantum layer to the `v2` sender, for callers that
   ask for it. `send::v2::PqKeyFetch` fetches the keys of a receiver

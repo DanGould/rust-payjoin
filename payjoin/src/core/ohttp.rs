@@ -12,15 +12,13 @@ const OHTTP_REQ_HEADER_BYTES: usize = 7;
 pub const PADDED_BHTTP_REQ_BYTES: usize =
     ENCAPSULATED_MESSAGE_BYTES - (N_ENC + N_T + OHTTP_REQ_HEADER_BYTES);
 
-/// Encapsulate an HTTP request for the directory to its secp256k1 key configuration.
-///
-/// The result is exactly [`ENCAPSULATED_MESSAGE_BYTES`] long, whatever the target and body.
-pub(crate) fn ohttp_encapsulate(
-    ohttp_keys: &OhttpKeys,
+/// The Binary HTTP request for `target_resource`, which [`ohttp_encapsulate`] pads and
+/// encapsulates.
+fn bhttp_request(
     method: &str,
     target_resource: &str,
     body: Option<&[u8]>,
-) -> Result<(Vec<u8>, OhttpResponse), OhttpEncapsulationError> {
+) -> Result<bhttp::Message, OhttpEncapsulationError> {
     use std::fmt::Write;
     let url = crate::core::Url::parse(target_resource)?;
     let mut path = url.path().to_string();
@@ -43,6 +41,35 @@ pub(crate) fn ohttp_encapsulate(
     if let Some(body) = body {
         bhttp_message.write_content(body);
     }
+    Ok(bhttp_message)
+}
+
+/// Whether a `method` request to `target_resource` with a body of `body_len` bytes fits in one
+/// encapsulated request.
+///
+/// The Binary HTTP encoding of the method and the URL shares [`PADDED_BHTTP_REQ_BYTES`] with
+/// the body, so the longer the URL, the smaller the largest body.
+pub(crate) fn request_fits(
+    method: &str,
+    target_resource: &str,
+    body_len: usize,
+) -> Result<bool, OhttpEncapsulationError> {
+    let mut bhttp_req = Vec::new();
+    bhttp_request(method, target_resource, Some(&vec![0u8; body_len]))?
+        .write_bhttp(bhttp::Mode::KnownLength, &mut bhttp_req)?;
+    Ok(bhttp_req.len() <= PADDED_BHTTP_REQ_BYTES)
+}
+
+/// Encapsulate an HTTP request for the directory to its secp256k1 key configuration.
+///
+/// The result is exactly [`ENCAPSULATED_MESSAGE_BYTES`] long, whatever the target and body.
+pub(crate) fn ohttp_encapsulate(
+    ohttp_keys: &OhttpKeys,
+    method: &str,
+    target_resource: &str,
+    body: Option<&[u8]>,
+) -> Result<(Vec<u8>, OhttpResponse), OhttpEncapsulationError> {
+    let bhttp_message = bhttp_request(method, target_resource, body)?;
 
     let mut bhttp_req = vec![0u8; PADDED_BHTTP_REQ_BYTES];
     OsRng.fill_bytes(&mut bhttp_req);

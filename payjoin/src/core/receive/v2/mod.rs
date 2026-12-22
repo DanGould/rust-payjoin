@@ -51,8 +51,8 @@ use crate::core::Url;
 use crate::error::{InternalReplayError, ReplayError};
 use crate::hpke::{decrypt_message_a, encrypt_message_b, HpkeKeyPair, HpkePublicKey};
 use crate::ohttp::{
-    ohttp_encapsulate, process_get_res, process_post_res, OhttpEncapsulationError, OhttpKeys,
-    OhttpResponse,
+    ohttp_encapsulate, process_get_res, process_post_res, request_fits, OhttpEncapsulationError,
+    OhttpKeys, OhttpResponse,
 };
 use crate::output_substitution::OutputSubstitution;
 use crate::persist::{
@@ -60,7 +60,7 @@ use crate::persist::{
     MaybeTerminalSuccessTransition, MaybeTerminalTransition, MaybeTransientTransition,
     NextStateTransition, TerminalTransition,
 };
-use crate::pq::{MlKemSecretKey, ReplySecret};
+use crate::pq::{MlKemSecretKey, ReplySecret, PQ_PADDED_MESSAGE_BYTES};
 use crate::receive::optional_parameters::Params;
 use crate::receive::{
     check_payload, mark_checklist, parse_payload, ChecklistItem, InputOwnership, InputPair,
@@ -977,6 +977,10 @@ impl PqReceiverBuilder {
     /// Construct an OHTTP encapsulated POST request that stores the key message at the directory.
     ///
     /// The key message is the same every time, so posting it again is harmless.
+    ///
+    /// Fails if the directory URL is too long for a post-quantum message to fit beside a mailbox
+    /// URL in an OHTTP request. Another relay or another attempt does not cure it: use a directory
+    /// with a shorter URL, or a classic session.
     pub fn create_key_request(
         &self,
         ohttp_relay: impl IntoUrl,
@@ -989,6 +993,11 @@ impl PqReceiverBuilder {
             &session_context.directory,
             &crate::pq::key_mailbox_id(session_context.receiver_key.public_key()),
         );
+        // No later request of the session needs more room: no body is larger than a post-quantum
+        // message, no method is longer than `POST`, and no mailbox URL is longer than this one.
+        if !request_fits("POST", target.as_str(), PQ_PADDED_MESSAGE_BYTES)? {
+            return Err(InternalCreateRequestError::PqMailboxUrlTooLong.into());
+        }
         let (body, ctx) = ohttp_encapsulate(
             &session_context.ohttp_keys,
             "POST",
@@ -4002,6 +4011,40 @@ pub mod test {
             Time::from_now(Duration::ZERO).expect("now is a valid time");
         let err = builder.create_key_request(EXAMPLE_URL).err().expect("the session has expired");
         assert_eq!(err.to_string(), "session expired");
+    }
+
+    /// The longest mailbox URL that leaves room for a post-quantum message in an OHTTP request is
+    /// accepted, and one a character longer is refused with an error that names the cause.
+    #[test]
+    fn create_key_request_refuses_long_mailbox_url() -> Result<(), BoxError> {
+        let builder_at = |mailbox_url_len: usize| {
+            let (_, mut builder) = pq_builder();
+            // A mailbox URL is the directory URL, a slash and a 13-character mailbox ID.
+            let path = "a".repeat(mailbox_url_len - "https://example.com/".len() - "/".len() - 13);
+            builder.session_context.directory =
+                Url::parse(&format!("https://example.com/{path}")).expect("a valid URL");
+            let mailbox = mailbox_endpoint(
+                &builder.session_context.directory,
+                &builder.session_context.proposal_mailbox_id(),
+            );
+            assert_eq!(mailbox.as_str().len(), mailbox_url_len);
+            builder
+        };
+
+        // The framing of a POST to a short authority and a path longer than 63 bytes.
+        let framing = 19;
+        let room = crate::ohttp::PADDED_BHTTP_REQ_BYTES - PQ_PADDED_MESSAGE_BYTES - framing;
+        let longest = "https://".len() + room;
+        builder_at(longest).create_key_request(EXAMPLE_URL)?;
+        let err = builder_at(longest + 1)
+            .create_key_request(EXAMPLE_URL)
+            .err()
+            .expect("a post-quantum message does not fit");
+        assert_eq!(
+            err.to_string(),
+            "directory URL leaves no room for a post-quantum message in an OHTTP request"
+        );
+        Ok(())
     }
 
     /// The session's receiver key is the internal key tweaked to commit to the ML-KEM key, so a
