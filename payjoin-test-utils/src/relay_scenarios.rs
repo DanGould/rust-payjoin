@@ -184,9 +184,12 @@ where
     Ok(())
 }
 
-/// One relay fails with `502` while the other works. Then the first recovers
-/// and the second fails. The receiver must use the recovered relay within
-/// [`FAILOVER_DEADLINE`].
+/// The relay the receiver has been using fails with `502` while the other
+/// works. Then the first recovers and the second fails. The receiver must use
+/// the recovered relay within [`FAILOVER_DEADLINE`].
+///
+/// The relay that fails first is the one in use because a receiver that
+/// keeps each session on one relay never reaches a relay it has no need of.
 ///
 /// Catches a list of failed relays that is never cleared, so that a relay
 /// which failed once is never tried again.
@@ -196,13 +199,15 @@ where
     Fut: Future<Output = Result<G, BoxSendSyncError>>,
 {
     let (bench, setup) = Bench::start().await?;
-    let [first, second] = &bench.relays;
-    first.set_fault(Fault::Status(502));
+    let began = Instant::now();
     let _receiver = start(setup).await?;
+    let used = bench.first_used(began).await?;
+    let (first, second) = (&bench.relays[used], &bench.relays[1 - used]);
+    first.set_fault(Fault::Status(502));
 
     let failing = Fault::Status(502);
     let Some(failed_at) = wait_for(WARMUP_DEADLINE, || first.first_injected(&failing)).await else {
-        return Err(bench.fail("the receiver never sent a request through the failing relay"));
+        return Err(bench.fail("the receiver stopped polling before it reached the failing relay"));
     };
     if !second.wait_until(WARMUP_DEADLINE, |r| r.forwarded_since(failed_at) > 0).await {
         return Err(bench.fail("after one relay failed, the receiver did not use the other"));
