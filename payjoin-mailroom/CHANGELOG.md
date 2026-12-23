@@ -43,11 +43,15 @@
 ### API Changes
 
 - `key_config::read_server_config` is now `key_config::load_or_create_server_config`, and creates the key file if it is missing.
-- `ohttp_relay::Service::new_with_roots` returns `Result<Self, rustls::Error>`, failing if no usable TLS client config can be built, instead of `Self`.
+- `ohttp_relay::Service::new_with_roots` takes the relay's `AllowedPurposes` as a fifth argument and returns `Result<Self, rustls::Error>`, failing if no usable TLS client config can be built, instead of `Self`.
+- `config::Config` has a new public field, `ohttp_relay`.
+- `ohttp_relay::GatewayUri` implements `TryFrom<Authority>` instead of `From<Authority>`.
 - `access_control::spawn_address_list_updater` is no longer public.
 
 ### API Additions
 
+- Add `ohttp_relay::AllowedPurposes`, its error `ohttp_relay::InvalidPurpose`, and `ohttp_relay::Service::new_with_purposes`.
+- Add `config::OhttpRelayConfig`, the `[ohttp_relay]` section of the config.
 - Add `tls_server_config`, behind the `_manual-tls` feature, which builds the `RustlsConfig` for `serve_manual_tls` from a DER certificate chain and private key. It advertises HTTP/2 and HTTP/1.1 via ALPN and uses the same crypto provider as the rest of the mailroom.
 
 ## 0.1.3
