@@ -35,8 +35,7 @@
 - Bound every request body before buffering it, closing an unbounded-memory read on the OHTTP gateway, the relay, and the V1 routes. The directory reads at most 8192 bytes, the size of every BIP77 message. The relay reads at most 64 KiB, for every purpose. Over-limit bodies get 413, except V1 senders, who get `original-psbt-rejected` (#2031)
 - Return a parsing error instead of panicking on short gateway paths such as `/a.io` (#1999)
 - Report storage errors on mailbox writes and v1 responses with the status mailbox reads already use, instead of `400` for every v1 response error and `500` for every mailbox write error: `500` for a storage failure, `503` for a full mailbox store, and `410` for a v1 response after the sender stopped waiting
-- A receiver whose v1 response hits a storage failure or a full mailbox store now gets a transient error and can retry, where a `400` sent it to its fallback
-- Log a v1 sender that stopped waiting as a warning instead of an error, and log each storage failure once instead of twice
+- Log a storage failure on a mailbox read once instead of twice
 - Send the V1 `original-psbt-rejected` and `unavailable` errors as valid JSON. Their doubled braces kept senders from reading the error code (#2031)
 
 ### API Changes
