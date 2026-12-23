@@ -1,6 +1,7 @@
 ## [0.27.0]
 
 - Wraps payjoin-ffi 0.27.0; see its [changelog](https://github.com/payjoin/rust-payjoin/blob/payjoin-ffi-0.27.0/payjoin-ffi/CHANGELOG.md).
+- Requires `hooks` 2.0.2 or later, `code_assets` 1.2.1 or later, and `native_toolchain_rust` ^1.0.4 (#2052).
 
 ## [0.26.0]
 
