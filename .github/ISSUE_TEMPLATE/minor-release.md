@@ -31,7 +31,16 @@ release wrote its own, so there is nothing to compile here.
       `cargo +nightly`, so run it where rustup has a nightly toolchain. `nix develop .#release`
       has jq but no rustup; there, pass `--no-lock`, then run `contrib/update-lock-files.sh`
       from a rustup shell and `contrib/release/check-invariants.sh CRATE` again.
-- [ ] Read the new changelog section once; fix wording, do not add history.
+- [ ] For crates other than `payjoin`, which CI doesn't check, run
+      `cargo semver-checks -p CRATE --baseline-rev CRATE-LAST_VERSION` and check that every
+      break it reports is under `### API Changes`.
+- [ ] Check every entry in the new changelog section against the code. Fragments are written
+      one pull request at a time, so a later pull request can make an earlier entry untrue.
+      Read what an entry says the crate does now at the bump commit, and what it says the
+      crate used to do at the last tag. Fix or delete entries that are wrong, and add entries
+      for user-visible changes that have none. You can give the first pass to a code
+      assistant with the prompt in "Changelog check" below; a person still reads every
+      finding before the bump commit.
 - [ ] One commit, "Bump CRATE version to MAJOR.MINOR+1.0". Open the PR against `master`.
       The `Check release version bump` job runs check-invariants, a publish dry run and,
       for `payjoin`, cargo-semver-checks.
@@ -44,6 +53,15 @@ section and fills in any new placeholders. If one merges after the bump PR and b
 tag, do the same in a new pull request; if that fills in placeholders under `CRATE/src`,
 it needs the `changelog: none` label. `tag.sh` refuses to tag while `CRATE/changelog.d/`
 holds a fragment.
+
+#### Changelog check
+
+For each entry in the `## MAJOR.MINOR+1.0` section of `CRATE/CHANGELOG.md`, check it
+against the code. Read the current behaviour at `HEAD` and the previous behaviour at tag
+`CRATE-LAST_VERSION`. Find the pull requests that touched the same code after the entry
+was written. List each entry as true, stale, wrong or incomplete, with file and line
+evidence and replacement text in the changelog's style. Then diff the public API and
+config between the tag and `HEAD`, and list user-visible changes with no entry.
 
 #### Tag and publish
 

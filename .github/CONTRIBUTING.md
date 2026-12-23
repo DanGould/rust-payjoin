@@ -113,6 +113,8 @@ echo "✓  Pre-commit hook passed"
 
 Each release crate (`payjoin`, `payjoin-cli`, `payjoin-mailroom`) and `payjoin-ffi` keeps a `CHANGELOG.md`. Pull requests don't edit it. If your pull request changes what a user of that crate sees, add a new file to the crate's `changelog.d/` directory in the same commit, such as `payjoin/changelog.d/reject-duplicate-inputs.md`. Give it a name no other pull request is likely to pick, so two pull requests never touch the same file. Write it for the person reading the release notes, not for the reviewer.
 
+Describe the change against the last release, not against `master`: "used to" means what users have installed, so a fix for a bug that never shipped needs no fragment. If your pull request changes behaviour that an unreleased fragment describes, edit that fragment in the same commit, so it stays true at release.
+
 A fragment must be a visible, regular `.md` file with LF line endings. It holds one or more Markdown list items starting with `- `. Indent continuation lines by at least two spaces or a tab. Blank lines within an item, including paragraphs and indented code blocks, are preserved; spacing between items, headings and fragments is trimmed. Only `### ` headings are allowed at the top level, such as `### API Additions` or `### Bug Fixes`; the release collects every fragment's items under the heading they share.
 
 ```markdown
