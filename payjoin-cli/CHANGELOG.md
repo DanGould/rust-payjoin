@@ -2,6 +2,7 @@
 
 ## 1.1.0
 
+- Use payjoin 1.4.0, up from 1.2.0. `send` now parses URIs under BIP 321: keys match in any case, `req-pj` is accepted, and a URI with a repeated `amount` is rejected (#1975)
 - Answer a browser `GET` on the v1 receiver, other than `/bip21`, with `405 Method Not Allowed`, `Allow: POST` and a page saying the `pj` URL is meant for a wallet supporting payjoin, instead of `404 Not found` (#55)
 - The v2 receiver no longer prints the fallback transaction hex when the Original PSBT arrives. The message now points to `payjoin-cli cancel <session-id>`, which broadcasts the fallback transaction if the payjoin fails.
 - When `cancel` fails to broadcast the fallback transaction, it now says the session is still open and points to `cancel --no-broadcast` to close it. The hint for a cancelled session awaiting its fallback mentions the flag too.
