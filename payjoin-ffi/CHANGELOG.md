@@ -37,10 +37,12 @@
 - `PjUri.pq_key_fetch` returns a `PqKeyFetch` when the URI offers the
   post-quantum layer. It fetches the receiver's keys and reports the
   outcome in a `PqKeyFetchStep`. It raises an error, which ends the
-  session, when the directory's answer won't change on another request.
-  An empty key mailbox is such an error. `SenderBuilder.with_pq_keys`
-  takes the resulting `PqKeys`. A sender that does not fetch them pays the
-  URI as classic BIP 77.
+  attempt, when the directory's answer won't change on another request.
+  An empty key mailbox is such an error. After an error, don't pay the URI
+  as classic BIP 77, since the directory can cause any of these errors.
+  Only `PqKeyFetchStep.UnsupportedSuite` allows that.
+  `SenderBuilder.with_pq_keys` takes the resulting `PqKeys`. A sender that
+  doesn't use the post-quantum layer pays the URI as classic BIP 77.
 
 ## [0.26.0]
 
