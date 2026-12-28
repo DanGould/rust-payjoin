@@ -93,12 +93,14 @@ fn client_builder(extra_root: Option<&[u8]>) -> Result<ClientBuilder, Error> {
 ///
 /// An `https` directory may redirect the request, but only to another
 /// `https` URL.
+///
+/// Fails without sending a request when `ohttp_relay` is not
+/// [`is_independent`](crate::relay::is_independent) of `payjoin_directory`.
 pub async fn fetch_ohttp_keys(
     ohttp_relay: impl IntoUrl,
     payjoin_directory: impl IntoUrl,
 ) -> Result<OhttpKeys, Error> {
-    let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
-    let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
+    let (proxy, ohttp_keys_url) = proxy_and_keys_url(ohttp_relay, payjoin_directory)?;
     let client = client_builder(None)?
         .proxy(proxy)
         .http1_only()
@@ -126,14 +128,16 @@ pub async fn fetch_ohttp_keys(
 ///
 /// An `https` directory may redirect the request, but only to another
 /// `https` URL.
+///
+/// Fails without sending a request when `ohttp_relay` is not
+/// [`is_independent`](crate::relay::is_independent) of `payjoin_directory`.
 #[cfg(feature = "_manual-tls")]
 pub async fn fetch_ohttp_keys_with_cert(
     ohttp_relay: impl IntoUrl,
     payjoin_directory: impl IntoUrl,
     cert_der: &[u8],
 ) -> Result<OhttpKeys, Error> {
-    let ohttp_keys_url = payjoin_directory.into_url()?.join("/.well-known/ohttp-gateway")?;
-    let proxy = Proxy::all(ohttp_relay.into_url()?.as_str())?;
+    let (proxy, ohttp_keys_url) = proxy_and_keys_url(ohttp_relay, payjoin_directory)?;
     let client = client_builder(Some(cert_der))?
         .proxy(proxy)
         .http1_only()
@@ -146,6 +150,22 @@ pub async fn fetch_ohttp_keys_with_cert(
         .send()
         .await?;
     parse_ohttp_keys_response(res).await
+}
+
+/// The proxy for `ohttp_relay` and the URL of `payjoin_directory`'s OHTTP
+/// keys, or an error if the relay is run by the directory's operator, who
+/// would see the client's IP address fetching keys for the directory.
+fn proxy_and_keys_url(
+    ohttp_relay: impl IntoUrl,
+    payjoin_directory: impl IntoUrl,
+) -> Result<(Proxy, crate::Url), Error> {
+    let ohttp_relay = ohttp_relay.into_url()?;
+    let payjoin_directory = payjoin_directory.into_url()?;
+    if !crate::relay::is_independent(&ohttp_relay, &payjoin_directory) {
+        return Err(InternalErrorInner::RelayNotIndependent.into());
+    }
+    let ohttp_keys_url = payjoin_directory.join("/.well-known/ohttp-gateway")?;
+    Ok((Proxy::all(ohttp_relay.as_str())?, ohttp_keys_url))
 }
 
 async fn parse_ohttp_keys_response(res: reqwest::Response) -> Result<OhttpKeys, Error> {
@@ -217,6 +237,8 @@ enum InternalErrorInner {
     Io(std::io::Error),
     Rustls(rustls::Error),
     InvalidOhttpKeys(String),
+    /// The relay is run by the operator of the directory it would reach
+    RelayNotIndependent,
 }
 
 impl From<crate::core::UrlParseError> for Error {
@@ -267,6 +289,11 @@ impl std::fmt::Display for InternalErrorInner {
                 write!(f, "Invalid ohttp keys returned from payjoin directory: {e}")
             }
             Rustls(_) => write!(f, "TLS error"),
+            RelayNotIndependent => write!(
+                f,
+                "the OHTTP relay is run by the operator of the directory, so it could link \
+                 the client's IP address to its mailbox"
+            ),
         }
     }
 }
@@ -289,7 +316,7 @@ impl std::error::Error for InternalErrorInner {
             Reqwest(e) => Some(e),
             ParseUrl(e) => Some(e),
             Io(e) => Some(e),
-            InvalidOhttpKeys(_) => None,
+            InvalidOhttpKeys(_) | RelayNotIndependent => None,
             Rustls(e) => Some(e),
         }
     }
@@ -664,6 +691,45 @@ mod tests {
         let expected = OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes()).unwrap();
         assert!(keys == expected);
         assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A relay run by the directory's operator is refused before any
+    /// request, here a relay and an `http` directory on one loopback port.
+    #[tokio::test]
+    async fn fetch_through_a_relay_of_the_directory_operator_is_refused() {
+        let (relay, plain_requests) = relay_with_http_directory().await;
+        let directory = relay.replace("127.0.0.1", "localhost");
+
+        let err = fetch_ohttp_keys(relay.as_str(), directory.as_str())
+            .await
+            .expect_err("a relay of the directory's operator should be refused");
+
+        assert!(matches!(
+            err,
+            Error::Internal(InternalError(InternalErrorInner::RelayNotIndependent))
+        ));
+        assert!(!err.is_directory_response_error());
+        assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// As [`fetch_through_a_relay_of_the_directory_operator_is_refused`], with
+    /// an extra root.
+    #[cfg(feature = "_manual-tls")]
+    #[tokio::test]
+    async fn fetch_with_cert_through_a_relay_of_the_directory_operator_is_refused() {
+        let (relay, plain_requests) = relay_with_http_directory().await;
+        let directory = relay.replace("127.0.0.1", "localhost");
+        let cert_der = payjoin_test_utils::local_cert_key().cert.der().to_vec();
+
+        let err = fetch_ohttp_keys_with_cert(relay.as_str(), directory.as_str(), &cert_der)
+            .await
+            .expect_err("a relay of the directory's operator should be refused");
+
+        assert!(matches!(
+            err,
+            Error::Internal(InternalError(InternalErrorInner::RelayNotIndependent))
+        ));
+        assert_eq!(plain_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// An `https` directory that redirects to an `http` URL is refused, so the

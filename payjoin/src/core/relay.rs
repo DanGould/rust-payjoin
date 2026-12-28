@@ -8,7 +8,8 @@
 //! Operators are told apart by host name alone. That is all a client knows
 //! about a relay or directory before contacting it. Every session method
 //! that builds a request through a relay refuses a relay that is not
-//! [`is_independent`] of the session's directory.
+//! [`is_independent`] of the session's directory, and so do the `io`
+//! functions that fetch a directory's OHTTP keys through a relay.
 //!
 //! Every relay a session uses also sees the client's IP address, and any of
 //! them colluding with the directory can link that address to the
