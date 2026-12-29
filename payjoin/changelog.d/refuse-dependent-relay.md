@@ -8,3 +8,7 @@
   operator running both could link the client's IP address to its
   mailbox. Choose relays with the `relays` method of the same type to
   never get this error.
+- `io::fetch_ohttp_keys` and `io::fetch_ohttp_keys_with_cert` now fail
+  without sending a request when the OHTTP relay is not
+  `relay::is_independent` of the directory, since the directory's operator
+  would see the client's IP address fetching its keys.

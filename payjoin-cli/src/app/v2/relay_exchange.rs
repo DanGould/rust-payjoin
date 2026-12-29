@@ -14,6 +14,7 @@ use payjoin::receive::v2::{
     HasReplyableError, Initialized, Monitor, PayjoinProposal, PendingFallback, PqKeyPostStep,
     PqReceiverBuilder, Receiver, SessionEvent, UncheckedOriginalPayload,
 };
+use payjoin::relay::{NextStep, RelayedResponseError};
 use payjoin::send::v2::{
     PollingForProposal, PqKeyFetch, PqKeyFetchStep, PqKeys, Sender, WithReplyKey,
 };
@@ -37,18 +38,15 @@ impl RequestExpiry for payjoin::receive::v2::CreateRequestError {
     fn expired(&self) -> bool { self.is_expired() }
 }
 
-/// An error from processing a directory response that can report whether
-/// the response failed OHTTP decapsulation. The relay may have produced such
-/// a response.
+/// An error from processing a directory response before a session exists
+/// that can report whether the response failed OHTTP decapsulation. The
+/// relay may have produced such a response. A session's errors say so
+/// through [`PersistedError::next_step`].
 pub(crate) trait ResponseDecapsulation {
     fn decapsulation_failed(&self) -> bool;
 }
 
 impl ResponseDecapsulation for payjoin::send::v2::DecapsulationError {
-    fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
-}
-
-impl ResponseDecapsulation for payjoin::send::ResponseError {
     fn decapsulation_failed(&self) -> bool { self.is_ohttp_decapsulation_failure() }
 }
 
@@ -101,27 +99,28 @@ impl<S, T, E> Processed<S, T, E> {
 impl<S, T, A, St, Es> From<Result<T, PersistedError<A, St, Es, S>>>
     for Processed<S, T, PersistedError<A, St, Es, S>>
 where
-    A: std::error::Error + ResponseDecapsulation,
+    A: std::error::Error + RelayedResponseError,
     St: std::error::Error,
     Es: fmt::Debug,
     S: fmt::Debug,
 {
     fn from(result: Result<T, PersistedError<A, St, Es, S>>) -> Self {
-        match result {
-            Ok(output) => Processed::Done(output),
-            Err(e) if e.is_transient() => {
-                let message = e.to_string();
-                let decapsulation_failed =
-                    e.api_error_ref().is_some_and(ResponseDecapsulation::decapsulation_failed);
-                let state = e.transient_state().expect("transient error carries current state");
-                if decapsulation_failed {
-                    Processed::DecapsulationFailure(state, message)
-                } else {
-                    Processed::Transient(state, message)
-                }
-            }
-            Err(e) if e.is_fatal() => Processed::Fatal(e),
-            Err(e) => Processed::Storage(e),
+        let e = match result {
+            Ok(output) => return Processed::Done(output),
+            Err(e) => e,
+        };
+        let message = e.to_string();
+        match e.next_step() {
+            NextStep::TryNextRelay => Processed::DecapsulationFailure(
+                e.transient_state().expect("transient error carries current state"),
+                message,
+            ),
+            NextStep::RetryLater => Processed::Transient(
+                e.transient_state().expect("transient error carries current state"),
+                message,
+            ),
+            NextStep::Fatal => Processed::Fatal(e),
+            NextStep::StorageFailed => Processed::Storage(e),
         }
     }
 }

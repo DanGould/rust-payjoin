@@ -447,6 +447,16 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
             self.assertEqual(len(request_send.request.body), 8192)
+            # A poll answered with a body the relay may have produced moves
+            # the sender to the next relay.
+            poll_req = send_ctx.create_poll_request(ohttp_relay)
+            with self.assertRaises(SenderPersistedError) as garbage:
+                send_ctx.process_response(
+                    bytes(max_relay_response_bytes()), poll_req.ohttp_ctx
+                ).save(sender_persister)
+            self.assertEqual(
+                sender_next_step(garbage.exception), RelayNextStep.TRY_NEXT_RELAY
+            )
             # POST Original PSBT
 
             # **********************
@@ -558,8 +568,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             raise
 
     async def test_poll_fails_over_in_the_session_relay_order(self):
-        """A wallet's whole relay loop: try the session's relays in order,
-        move on only when a relay fails, and stop at the directory's answer."""
+        """A wallet's whole relay loop: try the session's relays in the
+        order its picker gives, move on only when a relay fails, and stop at
+        the directory's answer. The next request starts at the relay that
+        worked."""
         services = TestServices.initialize()
         services.wait_for_services_ready()
         directory = services.directory_url()
@@ -585,27 +597,23 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(relays), sorted([dead + "/", live + "/"]))
         self.assertEqual(session.relays([live, dead]), relays)
 
-        def relay_failed(error: ReceiverPersistedError) -> bool:
-            return (
-                isinstance(error, ReceiverPersistedError.Transient)
-                and isinstance(error[0], ReceiverError.Protocol)
-                and error[0][0].is_ohttp_decapsulation_failure()
-            )
-
         # A body that fails OHTTP decapsulation is the relay's fault.
         req = session.create_poll_request(live)
         with self.assertRaises(ReceiverPersistedError) as garbage:
             session.process_response(
                 bytes(max_relay_response_bytes()), req.client_response
             ).save(persister)
-        self.assertTrue(relay_failed(garbage.exception))
+        self.assertEqual(
+            receiver_next_step(garbage.exception), RelayNextStep.TRY_NEXT_RELAY
+        )
 
+        picker = RelayPicker()
         tried = []
         outcome = None
         async with httpx2.AsyncClient(
             timeout=relay_timeout_seconds(), trust_env=False
         ) as http:
-            for relay in relays:
+            for relay in picker.order(relays):
                 tried.append(relay)
                 req = session.create_poll_request(relay)
                 try:
@@ -616,21 +624,28 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                     )
                     response.raise_for_status()
                 except httpx2.HTTPError:
+                    picker.relay_failed(relay)
                     continue
                 if len(response.content) > max_relay_response_bytes():
+                    picker.relay_failed(relay)
                     continue
                 try:
                     outcome = session.process_response(
                         response.content, req.client_response
                     ).save(persister)
                 except ReceiverPersistedError as e:
-                    if relay_failed(e):
+                    if receiver_next_step(e) == RelayNextStep.TRY_NEXT_RELAY:
+                        picker.relay_failed(relay)
                         continue
+                    picker.relay_worked(relay)
                     raise
+                picker.relay_worked(relay)
                 break
         self.assertIsNotNone(outcome)
         self.assertTrue(outcome.is_STASIS())
         self.assertEqual(tried, [dead + "/", live + "/"])
+        # The dead relay goes behind the one that worked for the next poll.
+        self.assertEqual(picker.order(relays), [live + "/", dead + "/"])
 
     async def test_integration_v2_to_v2_callback(self):
         await self._run_integration_v2_to_v2("callback")

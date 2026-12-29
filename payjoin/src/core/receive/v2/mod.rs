@@ -3598,6 +3598,7 @@ pub mod test {
             .expect_err("fatal response should error");
 
         assert!(err.api_error_ref().is_some());
+        assert_eq!(err.next_step(), crate::relay::NextStep::Fatal);
         assert_events(&persister, &[SessionEvent::Closed(SessionOutcome::Aborted)], true);
         Ok(())
     }
@@ -3622,6 +3623,7 @@ pub mod test {
 
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(!api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::RetryLater);
         assert_events(&persister, &[], false);
         Ok(())
     }
@@ -3646,6 +3648,7 @@ pub mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::TryNextRelay);
         assert_events(&persister, &[], false);
         Ok(())
     }
@@ -3668,6 +3671,7 @@ pub mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(!api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::RetryLater);
         assert_events(&persister, &[], false);
         Ok(())
     }
@@ -3690,6 +3694,7 @@ pub mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::TryNextRelay);
         assert_events(&persister, &[], false);
         Ok(())
     }
@@ -3711,6 +3716,7 @@ pub mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::TryNextRelay);
         assert_events(&persister, &[], false);
         Ok(())
     }
@@ -3732,6 +3738,7 @@ pub mod test {
             .process_response(&response, ctx)
             .save(&persister)
             .expect_err("fatal response should error");
+        assert_eq!(err.next_step(), crate::relay::NextStep::Fatal);
         let pending_fallback = err.fatal_state().expect("pending fallback should be carried");
 
         assert_eq!(pending_fallback.fallback_tx(), &expected_tx);

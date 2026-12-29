@@ -8,7 +8,8 @@
 //! Operators are told apart by host name alone. That is all a client knows
 //! about a relay or directory before contacting it. Every session method
 //! that builds a request through a relay refuses a relay that is not
-//! [`is_independent`] of the session's directory.
+//! [`is_independent`] of the session's directory, and so do the `io`
+//! functions that fetch a directory's OHTTP keys through a relay.
 //!
 //! Every relay a session uses also sees the client's IP address, and any of
 //! them colluding with the directory can link that address to the
@@ -33,9 +34,22 @@
 //! session's to handle. A directory holds a poll on an empty mailbox open
 //! for up to 30 seconds, so a timeout must be longer than that, such as
 //! [`RELAY_TIMEOUT`].
+//!
+//! When a session rejects a response, [`PersistedError::next_step`] says
+//! which of these happened and what a relay loop does next.
+//!
+//! A relay that has failed is likely to fail again soon, so a
+//! [`RelayPicker`] remembers a session's failures and orders its relays
+//! around them for each request.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
+#[cfg(target_arch = "wasm32")]
+use web_time::{Duration, Instant};
 
+use crate::persist::PersistedError;
 use crate::Url;
 
 /// How long a request through a relay may take, from connecting until the
@@ -43,7 +57,7 @@ use crate::Url;
 ///
 /// BIP 77 says a directory should hold a poll on an empty mailbox open for
 /// 30 seconds, so this leaves room for that and for the relay's latency.
-pub const RELAY_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(60);
+pub const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The relays in `relays` that may carry requests to `directory`, in the
 /// order a session holding `secret` tries them.
@@ -146,6 +160,165 @@ fn port_or_default(url: &Url) -> Option<u16> {
         "https" => Some(443),
         _ => None,
     })
+}
+
+/// What a relay loop does after a session rejects a directory's response.
+///
+/// Returned by [`PersistedError::next_step`] for the transitions that
+/// process a response sent through a relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    /// The response failed OHTTP decapsulation or was the wrong size, so the
+    /// relay may have produced it. Send the request again through the next
+    /// relay in the session's order.
+    TryNextRelay,
+    /// The directory answered and the session rejected the answer without
+    /// persisting anything. Retry the same transition later. Another relay
+    /// would reach the same directory, so do not move to one.
+    RetryLater,
+    /// The session failed and persisted the failure: it is closed or has
+    /// moved to an error state, which [`PersistedError::fatal_state`] holds.
+    /// Stop sending this request.
+    Fatal,
+    /// Persisting the outcome failed, so the session's state is unknown.
+    /// Stop, and replay the session from storage once it works again.
+    StorageFailed,
+}
+
+/// An error from a transition that processes a response sent through an
+/// OHTTP relay, for which [`PersistedError::next_step`] is defined.
+///
+/// Sealed: implemented only by this crate's response errors.
+pub trait RelayedResponseError: sealed::RelayedResponseError {}
+
+mod sealed {
+    pub trait RelayedResponseError {
+        /// Whether the relay may have produced the response.
+        fn relay_may_have_produced(&self) -> bool;
+    }
+}
+
+macro_rules! impl_relayed_response_error {
+    ($($error:ty),*) => {$(
+        impl RelayedResponseError for $error {}
+        impl sealed::RelayedResponseError for $error {
+            fn relay_may_have_produced(&self) -> bool { self.is_ohttp_decapsulation_failure() }
+        }
+    )*};
+}
+
+impl_relayed_response_error!(
+    crate::receive::ProtocolError,
+    crate::send::ResponseError,
+    crate::send::v2::DecapsulationError
+);
+
+impl<ApiErr, StorageErr, ErrorState, CurrentState>
+    PersistedError<ApiErr, StorageErr, ErrorState, CurrentState>
+where
+    ApiErr: std::error::Error + RelayedResponseError,
+    StorageErr: std::error::Error,
+    ErrorState: std::fmt::Debug,
+    CurrentState: std::fmt::Debug,
+{
+    /// What a relay loop does after this rejection of a directory's
+    /// response. See [`NextStep`].
+    ///
+    /// Only a transient rejection can be the relay's fault, since a relay
+    /// cannot produce a response that passes OHTTP decapsulation, and only
+    /// such a response can fail a session.
+    pub fn next_step(&self) -> NextStep {
+        if self.storage_error_ref().is_some() {
+            NextStep::StorageFailed
+        } else if self.is_fatal() {
+            NextStep::Fatal
+        } else if self.api_error_ref().is_some_and(|e| e.relay_may_have_produced()) {
+            NextStep::TryNextRelay
+        } else {
+            NextStep::RetryLater
+        }
+    }
+}
+
+/// How long a relay that failed a session is tried after the next one that
+/// has not. Long enough that a relay that stalls costs [`RELAY_TIMEOUT`] once
+/// rather than on every poll, short enough that a relay that recovers is
+/// soon used again.
+const DEMOTION: Duration = Duration::from_secs(10 * 60);
+
+/// Remembers the relays that failed one session and orders the session's
+/// relays around them for each request.
+///
+/// Keep one per session, for as long as the session runs. Pass each request's
+/// relays in the session's order, from [`Receiver::relays`] or
+/// [`Sender::relays`], to [`Self::order`], send the request through the first
+/// relay that works, and report each relay tried with [`Self::relay_failed`]
+/// or [`Self::relay_worked`]. A relay has failed when the request through it
+/// does not complete within [`RELAY_TIMEOUT`], when its response is longer
+/// than [`ENCAPSULATED_MESSAGE_BYTES`], or when
+/// [`PersistedError::next_step`] is [`NextStep::TryNextRelay`]. A relay that
+/// carried a response the session accepted, or any other rejection, worked.
+///
+/// A picker shared between sessions would move them all off a relay at the
+/// same moment, which could let the directory tell that they belong to one
+/// client. Failures are kept in memory only: after a restart the session's
+/// order alone decides.
+///
+/// [`Receiver::relays`]: crate::receive::v2::Receiver::relays
+/// [`Sender::relays`]: crate::send::v2::Sender::relays
+/// [`ENCAPSULATED_MESSAGE_BYTES`]: crate::directory::ENCAPSULATED_MESSAGE_BYTES
+#[derive(Debug, Clone, Default)]
+pub struct RelayPicker {
+    /// When each relay last failed, until it next works.
+    failures: Vec<(Url, Instant)>,
+}
+
+impl RelayPicker {
+    /// A picker for a session no relay has failed yet.
+    pub fn new() -> Self { Self::default() }
+
+    /// `relays`, the session's relays in its order, in the order to try them
+    /// for the next request.
+    ///
+    /// A relay that failed within the last ten minutes goes behind the next
+    /// relay that has not, keeping the order among the rest. Not to the back:
+    /// the relays ahead of the first one that works are relays the session
+    /// has already tried, so they have seen the client's IP address. If the
+    /// one that works fails in turn, they are tried again before any relay
+    /// the session has not used.
+    pub fn order(&self, relays: &[Url]) -> Vec<Url> { self.order_at(relays, Instant::now()) }
+
+    /// Record that the request through `relay` failed.
+    pub fn relay_failed(&mut self, relay: &Url) { self.relay_failed_at(relay, Instant::now()) }
+
+    /// Record that `relay` carried the directory's response, so it is tried
+    /// in its place in the session's order again.
+    pub fn relay_worked(&mut self, relay: &Url) { self.failures.retain(|(r, _)| r != relay); }
+
+    fn order_at(&self, relays: &[Url], now: Instant) -> Vec<Url> {
+        let recently_failed = |relay: &Url| {
+            self.failures
+                .iter()
+                .any(|(r, at)| r == relay && now.saturating_duration_since(*at) < DEMOTION)
+        };
+        let mut failed = Vec::new();
+        let mut ordered = Vec::with_capacity(relays.len());
+        for relay in relays {
+            if recently_failed(relay) {
+                failed.push(relay.clone());
+            } else {
+                ordered.push(relay.clone());
+                ordered.append(&mut failed);
+            }
+        }
+        ordered.append(&mut failed);
+        ordered
+    }
+
+    fn relay_failed_at(&mut self, relay: &Url, now: Instant) {
+        self.relay_worked(relay);
+        self.failures.push((relay.clone(), now));
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +469,90 @@ mod tests {
             &url("https://relay.example..com"),
             &url("https://pj.example.com")
         ));
+    }
+
+    /// A rejection whose outcome could not be persisted leaves the session's
+    /// state unknown, whatever the response was.
+    #[test]
+    fn storage_failure_is_reported_first() {
+        use crate::persist::InternalPersistedError;
+
+        let err: PersistedError<crate::send::v2::DecapsulationError, std::io::Error> =
+            InternalPersistedError::Storage(std::io::Error::other("disk full")).into();
+        assert_eq!(err.next_step(), NextStep::StorageFailed);
+    }
+
+    fn relays(names: &[&str]) -> Vec<Url> {
+        names.iter().map(|name| url(&format!("https://{name}.example/"))).collect()
+    }
+
+    /// A relay that failed goes behind the next relay that has not, ahead of
+    /// the relays after that one, so when the relay in use fails too the
+    /// session returns to one it has already used before trying a new one.
+    #[test]
+    fn failed_relay_stays_ahead_of_unused_relays() {
+        let order = relays(&["a", "b", "c"]);
+        let [a, b, c] = [&order[0], &order[1], &order[2]];
+        let now = Instant::now();
+        let mut picker = RelayPicker::new();
+
+        assert_eq!(picker.order_at(&order, now), [a.clone(), b.clone(), c.clone()]);
+        picker.relay_failed_at(a, now);
+        assert_eq!(picker.order_at(&order, now), [b.clone(), a.clone(), c.clone()]);
+        picker.relay_failed_at(b, now);
+        assert_eq!(picker.order_at(&order, now), [c.clone(), a.clone(), b.clone()]);
+        picker.relay_worked(a);
+        assert_eq!(picker.order_at(&order, now), [a.clone(), c.clone(), b.clone()]);
+        picker.relay_worked(b);
+        assert_eq!(picker.order_at(&order, now), order);
+    }
+
+    /// Relays that have not failed keep the session's order, whatever the
+    /// failures around them.
+    #[test]
+    fn working_relays_keep_the_session_order() {
+        let order = relays(&["a", "b", "c", "d", "e"]);
+        let now = Instant::now();
+        let mut picker = RelayPicker::new();
+        picker.relay_failed_at(&order[1], now);
+        picker.relay_failed_at(&order[3], now);
+
+        assert_eq!(
+            picker.order_at(&order, now),
+            [&order[0], &order[2], &order[1], &order[4], &order[3]].map(Clone::clone)
+        );
+        // Every relay failed: the session's order still decides.
+        for relay in &order {
+            picker.relay_failed_at(relay, now);
+        }
+        assert_eq!(picker.order_at(&order, now), order);
+    }
+
+    /// A relay that failed is tried in its place again once ten minutes have
+    /// passed, so a relay that recovers is used again, and a failure moves
+    /// that time forward.
+    #[test]
+    fn failure_is_forgotten_after_the_demotion() {
+        let order = relays(&["a", "b"]);
+        let start = Instant::now();
+        let mut picker = RelayPicker::new();
+        picker.relay_failed_at(&order[0], start);
+
+        let almost = start + DEMOTION - Duration::from_secs(1);
+        assert_eq!(picker.order_at(&order, almost)[0], order[1]);
+        assert_eq!(picker.order_at(&order, start + DEMOTION), order);
+
+        picker.relay_failed_at(&order[0], almost);
+        assert_eq!(picker.order_at(&order, start + DEMOTION)[0], order[1]);
+    }
+
+    /// Relays the picker has never seen, such as a relay added to the
+    /// configuration, come in the order given.
+    #[test]
+    fn unknown_relays_come_in_the_order_given() {
+        let mut picker = RelayPicker::new();
+        picker.relay_failed(&url("https://gone.example/"));
+        let order = relays(&["a", "b"]);
+        assert_eq!(picker.order(&order), order);
     }
 }
