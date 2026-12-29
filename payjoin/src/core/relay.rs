@@ -34,9 +34,13 @@
 //! session's to handle. A directory holds a poll on an empty mailbox open
 //! for up to 30 seconds, so a timeout must be longer than that, such as
 //! [`RELAY_TIMEOUT`].
+//!
+//! When a session rejects a response, [`PersistedError::next_step`] says
+//! which of these happened and what a relay loop does next.
 
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 
+use crate::persist::PersistedError;
 use crate::Url;
 
 /// How long a request through a relay may take, from connecting until the
@@ -147,6 +151,84 @@ fn port_or_default(url: &Url) -> Option<u16> {
         "https" => Some(443),
         _ => None,
     })
+}
+
+/// What a relay loop does after a session rejects a directory's response.
+///
+/// Returned by [`PersistedError::next_step`] for the transitions that
+/// process a response sent through a relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    /// The response failed OHTTP decapsulation or was the wrong size, so the
+    /// relay may have produced it. Send the request again through the next
+    /// relay in the session's order.
+    TryNextRelay,
+    /// The directory answered and the session rejected the answer without
+    /// persisting anything. Retry the same transition later. Another relay
+    /// would reach the same directory, so do not move to one.
+    RetryLater,
+    /// The session failed and persisted the failure: it is closed or has
+    /// moved to an error state, which [`PersistedError::fatal_state`] holds.
+    /// Stop sending this request.
+    Fatal,
+    /// Persisting the outcome failed, so the session's state is unknown.
+    /// Stop, and replay the session from storage once it works again.
+    StorageFailed,
+}
+
+/// An error from a transition that processes a response sent through an
+/// OHTTP relay, for which [`PersistedError::next_step`] is defined.
+///
+/// Sealed: implemented only by this crate's response errors.
+pub trait RelayedResponseError: sealed::RelayedResponseError {}
+
+mod sealed {
+    pub trait RelayedResponseError {
+        /// Whether the relay may have produced the response.
+        fn relay_may_have_produced(&self) -> bool;
+    }
+}
+
+macro_rules! impl_relayed_response_error {
+    ($($error:ty),*) => {$(
+        impl RelayedResponseError for $error {}
+        impl sealed::RelayedResponseError for $error {
+            fn relay_may_have_produced(&self) -> bool { self.is_ohttp_decapsulation_failure() }
+        }
+    )*};
+}
+
+impl_relayed_response_error!(
+    crate::receive::ProtocolError,
+    crate::send::ResponseError,
+    crate::send::v2::DecapsulationError
+);
+
+impl<ApiErr, StorageErr, ErrorState, CurrentState>
+    PersistedError<ApiErr, StorageErr, ErrorState, CurrentState>
+where
+    ApiErr: std::error::Error + RelayedResponseError,
+    StorageErr: std::error::Error,
+    ErrorState: std::fmt::Debug,
+    CurrentState: std::fmt::Debug,
+{
+    /// What a relay loop does after this rejection of a directory's
+    /// response. See [`NextStep`].
+    ///
+    /// Only a transient rejection can be the relay's fault, since a relay
+    /// cannot produce a response that passes OHTTP decapsulation, and only
+    /// such a response can fail a session.
+    pub fn next_step(&self) -> NextStep {
+        if self.storage_error_ref().is_some() {
+            NextStep::StorageFailed
+        } else if self.is_fatal() {
+            NextStep::Fatal
+        } else if self.api_error_ref().is_some_and(|e| e.relay_may_have_produced()) {
+            NextStep::TryNextRelay
+        } else {
+            NextStep::RetryLater
+        }
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +379,16 @@ mod tests {
             &url("https://relay.example..com"),
             &url("https://pj.example.com")
         ));
+    }
+
+    /// A rejection whose outcome could not be persisted leaves the session's
+    /// state unknown, whatever the response was.
+    #[test]
+    fn storage_failure_is_reported_first() {
+        use crate::persist::InternalPersistedError;
+
+        let err: PersistedError<crate::send::v2::DecapsulationError, std::io::Error> =
+            InternalPersistedError::Storage(std::io::Error::other("disk full")).into();
+        assert_eq!(err.next_step(), NextStep::StorageFailed);
     }
 }

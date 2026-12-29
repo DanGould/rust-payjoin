@@ -91,6 +91,50 @@ class TestPostQuantum(unittest.TestCase):
         pq_builder.create_key_request("https://relay.example.org")
 
 
+class TestRelayNextStep(unittest.TestCase):
+    RELAY = "https://relay.example.org"
+
+    def receiver(self):
+        return (
+            payjoin.ReceiverBuilder(
+                "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
+                "https://example.com",
+                payjoin.OhttpKeys.decode(OHTTP_KEYS),
+            )
+            .build()
+            .save(InMemoryReceiverPersister())
+        )
+
+    def test_receiver_tries_the_next_relay_after_a_relay_fault(self):
+        receiver = self.receiver()
+        request = receiver.create_poll_request(self.RELAY)
+        with self.assertRaises(payjoin.ReceiverPersistedError) as error:
+            receiver.process_response(
+                bytes(payjoin.max_relay_response_bytes()), request.client_response
+            ).save(InMemoryReceiverPersister())
+        self.assertEqual(
+            payjoin.receiver_next_step(error.exception),
+            payjoin.RelayNextStep.TRY_NEXT_RELAY,
+        )
+
+    def test_sender_tries_the_next_relay_after_a_relay_fault(self):
+        uri = self.receiver().pj_uri()
+        sender = (
+            payjoin.SenderBuilder(payjoin.original_psbt(), uri)
+            .build_recommended(1000)
+            .save(InMemorySenderPersister())
+        )
+        request = sender.create_v2_post_request(self.RELAY)
+        with self.assertRaises(payjoin.SenderPersistedError) as error:
+            sender.process_response(
+                bytes(payjoin.max_relay_response_bytes()), request.ohttp_ctx
+            ).save(InMemorySenderPersister())
+        self.assertEqual(
+            payjoin.sender_next_step(error.exception),
+            payjoin.RelayNextStep.TRY_NEXT_RELAY,
+        )
+
+
 class TestClassifyReceiverTx(unittest.TestCase):
     def test_classify_receiver_tx_without_fallback(self):
         # A session that has not received the original has nothing to compare

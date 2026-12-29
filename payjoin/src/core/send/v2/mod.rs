@@ -1034,6 +1034,7 @@ mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::TryNextRelay);
         assert_nothing_persisted(&persister);
         Ok(())
     }
@@ -1056,6 +1057,7 @@ mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::TryNextRelay);
         assert_nothing_persisted(&persister);
         Ok(())
     }
@@ -1082,7 +1084,30 @@ mod test {
         assert!(err.is_transient());
         let api_error = err.api_error_ref().expect("rejection should carry an api error");
         assert!(!api_error.is_ohttp_decapsulation_failure());
+        assert_eq!(err.next_step(), crate::relay::NextStep::RetryLater);
         assert_nothing_persisted(&persister);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_client_error_to_poll_is_fatal() -> Result<(), BoxError> {
+        let expiration = Time::from_now(Duration::from_secs(60))?;
+        let sender = Sender {
+            state: PollingForProposal,
+            session_context: create_sender_context(expiration)?.session_context,
+        };
+        let (req, ctx) = sender.create_poll_request(RELAY)?;
+        let response =
+            ohttp_gateway_status_response(&req.body, http::StatusCode::BAD_REQUEST.as_u16());
+        let persister = InMemoryPersister::default();
+
+        let err = sender
+            .process_response(&response, ctx)
+            .save(&persister)
+            .expect_err("response should be rejected");
+
+        assert!(err.is_fatal());
+        assert_eq!(err.next_step(), crate::relay::NextStep::Fatal);
         Ok(())
     }
 

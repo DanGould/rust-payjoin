@@ -447,6 +447,16 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                 response.content, request_send.ohttp_ctx
             ).save(sender_persister)
             self.assertEqual(len(request_send.request.body), 8192)
+            # A poll answered with a body the relay may have produced moves
+            # the sender to the next relay.
+            poll_req = send_ctx.create_poll_request(ohttp_relay)
+            with self.assertRaises(SenderPersistedError) as garbage:
+                send_ctx.process_response(
+                    bytes(max_relay_response_bytes()), poll_req.ohttp_ctx
+                ).save(sender_persister)
+            self.assertEqual(
+                sender_next_step(garbage.exception), RelayNextStep.TRY_NEXT_RELAY
+            )
             # POST Original PSBT
 
             # **********************
@@ -585,20 +595,15 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(relays), sorted([dead + "/", live + "/"]))
         self.assertEqual(session.relays([live, dead]), relays)
 
-        def relay_failed(error: ReceiverPersistedError) -> bool:
-            return (
-                isinstance(error, ReceiverPersistedError.Transient)
-                and isinstance(error[0], ReceiverError.Protocol)
-                and error[0][0].is_ohttp_decapsulation_failure()
-            )
-
         # A body that fails OHTTP decapsulation is the relay's fault.
         req = session.create_poll_request(live)
         with self.assertRaises(ReceiverPersistedError) as garbage:
             session.process_response(
                 bytes(max_relay_response_bytes()), req.client_response
             ).save(persister)
-        self.assertTrue(relay_failed(garbage.exception))
+        self.assertEqual(
+            receiver_next_step(garbage.exception), RelayNextStep.TRY_NEXT_RELAY
+        )
 
         tried = []
         outcome = None
@@ -624,7 +629,7 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                         response.content, req.client_response
                     ).save(persister)
                 except ReceiverPersistedError as e:
-                    if relay_failed(e):
+                    if receiver_next_step(e) == RelayNextStep.TRY_NEXT_RELAY:
                         continue
                     raise
                 break

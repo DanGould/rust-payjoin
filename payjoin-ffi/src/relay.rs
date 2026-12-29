@@ -1,5 +1,7 @@
 //! Choosing OHTTP relays for a directory. See [`payjoin::relay`].
 
+use crate::receive::error::{ReceiverError, ReceiverPersistedError};
+use crate::send::error::{ResponseError, SenderError, SenderPersistedError};
 use crate::uri::UrlParseError;
 
 /// Whether the OHTTP relay at `relay` and the directory at `directory` are
@@ -28,6 +30,73 @@ pub fn relay_timeout_seconds() -> u64 { payjoin::relay::RELAY_TIMEOUT.as_secs() 
 /// See [`payjoin::directory::ENCAPSULATED_MESSAGE_BYTES`].
 #[uniffi::export]
 pub fn max_relay_response_bytes() -> u64 { payjoin::directory::ENCAPSULATED_MESSAGE_BYTES as u64 }
+
+/// What a relay loop does after a session rejects a directory's response.
+/// See [`payjoin::relay::NextStep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RelayNextStep {
+    /// The response failed OHTTP decapsulation or was the wrong size, so the
+    /// relay may have produced it. Send the request again through the next
+    /// relay in the session's order.
+    TryNextRelay,
+    /// The directory answered and the session rejected the answer without
+    /// persisting anything. Retry the same call later. Another relay would
+    /// reach the same directory, so do not move to one.
+    RetryLater,
+    /// The session failed and persisted the failure: it is closed or has
+    /// moved to an error state. Stop sending this request.
+    Fatal,
+    /// Persisting the outcome failed, so the session's state is unknown.
+    /// Stop, and replay the session from storage once it works again.
+    StorageFailed,
+}
+
+impl From<payjoin::relay::NextStep> for RelayNextStep {
+    fn from(value: payjoin::relay::NextStep) -> Self {
+        use payjoin::relay::NextStep;
+
+        match value {
+            NextStep::TryNextRelay => RelayNextStep::TryNextRelay,
+            NextStep::RetryLater => RelayNextStep::RetryLater,
+            NextStep::Fatal => RelayNextStep::Fatal,
+            NextStep::StorageFailed => RelayNextStep::StorageFailed,
+        }
+    }
+}
+
+/// What a relay loop does after `error` from saving a receiver transition
+/// that processed a directory's response: `process_response` or
+/// `process_error_response`. See [`RelayNextStep`].
+#[uniffi::export]
+pub fn receiver_next_step(error: ReceiverPersistedError) -> RelayNextStep {
+    match error {
+        ReceiverPersistedError::Storage(_) => RelayNextStep::StorageFailed,
+        ReceiverPersistedError::Fatal(_) => RelayNextStep::Fatal,
+        ReceiverPersistedError::Transient(ReceiverError::Protocol(e))
+            if e.is_ohttp_decapsulation_failure() =>
+            RelayNextStep::TryNextRelay,
+        ReceiverPersistedError::Transient(_) => RelayNextStep::RetryLater,
+    }
+}
+
+/// What a relay loop does after `error` from saving a sender transition
+/// that processed a directory's response: `process_response` after posting
+/// the original PSBT or after polling for the proposal. See
+/// [`RelayNextStep`].
+#[uniffi::export]
+pub fn sender_next_step(error: SenderPersistedError) -> RelayNextStep {
+    match error {
+        SenderPersistedError::Storage(_) => RelayNextStep::StorageFailed,
+        SenderPersistedError::Fatal(_) => RelayNextStep::Fatal,
+        SenderPersistedError::Transient(SenderError::Decapsulation(e))
+            if e.is_ohttp_decapsulation_failure() =>
+            RelayNextStep::TryNextRelay,
+        SenderPersistedError::Transient(SenderError::Response(ResponseError::Validation(e)))
+            if e.is_ohttp_decapsulation_failure() =>
+            RelayNextStep::TryNextRelay,
+        SenderPersistedError::Transient(_) => RelayNextStep::RetryLater,
+    }
+}
 
 /// Parse `relays`, put them in a session's order and print them again.
 pub(crate) fn ordered(
@@ -117,5 +186,172 @@ mod tests {
             assert_eq!(again.expect("URLs should parse"), ordered);
             assert!(invalid.is_err());
         }
+    }
+
+    /// A persister whose every write fails, as a full disk would.
+    #[cfg(feature = "_test-utils")]
+    struct FailingPersister<E>(std::marker::PhantomData<E>);
+
+    #[cfg(feature = "_test-utils")]
+    impl<E> FailingPersister<E> {
+        fn new() -> Self { Self(std::marker::PhantomData) }
+    }
+
+    #[cfg(feature = "_test-utils")]
+    impl<E: 'static> payjoin::persist::SessionPersister for FailingPersister<E> {
+        type InternalStorageError = std::io::Error;
+        type SessionEvent = E;
+
+        fn save_event(&self, _: E) -> Result<(), std::io::Error> {
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn load(&self) -> Result<Box<dyn Iterator<Item = E>>, std::io::Error> {
+            Ok(Box::new(std::iter::empty()))
+        }
+
+        fn close(&self) -> Result<(), std::io::Error> { Err(std::io::Error::other("disk full")) }
+    }
+
+    /// The binding functions give the library's next step for every way a
+    /// session can reject a directory's response, including both errors a
+    /// sender's failed decapsulation can arrive in.
+    #[cfg(feature = "_test-utils")]
+    #[test]
+    fn next_step_follows_the_library() {
+        use payjoin::bitcoin::{Address, FeeRate};
+        use payjoin::directory::ENCAPSULATED_MESSAGE_BYTES;
+        use payjoin::relay::NextStep;
+        use payjoin_test_utils::ohttp_gateway_status_response;
+
+        /// Check that `$err`, a library error, and its binding error give
+        /// `$expected` through `$next_step`.
+        macro_rules! assert_next_step {
+            ($err:expr, $next_step:ident, $expected:expr) => {{
+                let err = $err;
+                assert_eq!(err.next_step(), $expected);
+                assert_eq!($next_step(err.into()), RelayNextStep::from($expected));
+            }};
+        }
+
+        const RELAY: &str = "https://relay.two.example";
+        let garbage = [0u8; ENCAPSULATED_MESSAGE_BYTES];
+        let address: Address<_> =
+            "2N47mmrWXsNBvQR6k78hWJoTji57zXwNcU7".parse().expect("address should parse");
+        let keys = payjoin::OhttpKeys::decode(&payjoin_test_utils::ohttp_key_config_bytes())
+            .expect("keys should decode");
+        let receiver = payjoin::receive::v2::ReceiverBuilder::new(
+            address.assume_checked(),
+            "https://PJ.ONE.EXAMPLE",
+            keys,
+        )
+        .expect("builder should accept the directory")
+        .build()
+        .save(&crate::InMemoryPersister::default())
+        .expect("in-memory save should not fail");
+
+        let poll = |body: &dyn Fn(&[u8]) -> Vec<u8>| {
+            let (req, ctx) = receiver.create_poll_request(RELAY).expect("valid poll request");
+            (receiver.clone(), body(&req.body), ctx)
+        };
+        let (r, body, ctx) = poll(&|_| garbage.to_vec());
+        assert_next_step!(
+            r.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("garbage should be rejected"),
+            receiver_next_step,
+            NextStep::TryNextRelay
+        );
+        let (r, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 500));
+        assert_next_step!(
+            r.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("a server error should be rejected"),
+            receiver_next_step,
+            NextStep::RetryLater
+        );
+        let (r, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 400));
+        assert_next_step!(
+            r.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("a client error should be rejected"),
+            receiver_next_step,
+            NextStep::Fatal
+        );
+        let (r, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 400));
+        assert_next_step!(
+            r.process_response(&body, ctx)
+                .save(&FailingPersister::new())
+                .expect_err("the failure should not be persisted"),
+            receiver_next_step,
+            NextStep::StorageFailed
+        );
+
+        #[allow(deprecated)]
+        let sender = payjoin::send::v2::SenderBuilder::new(
+            payjoin_test_utils::PARSED_ORIGINAL_PSBT.clone(),
+            receiver.pj_uri(),
+        )
+        .build_recommended(FeeRate::BROADCAST_MIN)
+        .expect("build on test vector should succeed")
+        .save(&crate::InMemoryPersister::default())
+        .expect("in-memory save should not fail");
+
+        // Posting the original PSBT: a failed decapsulation is a
+        // `SenderError::Decapsulation`.
+        let (_, ctx) = sender.create_v2_post_request(RELAY).expect("valid post request");
+        assert_next_step!(
+            sender
+                .clone()
+                .process_response(&garbage, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("garbage should be rejected"),
+            sender_next_step,
+            NextStep::TryNextRelay
+        );
+        let (req, ctx) = sender.create_v2_post_request(RELAY).expect("valid post request");
+        let polling = sender
+            .process_response(&ohttp_gateway_status_response(&req.body, 200), ctx)
+            .save(&crate::InMemoryPersister::default())
+            .expect("the directory accepted the original PSBT");
+
+        // Polling for the proposal: a failed decapsulation is a
+        // `ResponseError::Validation`.
+        let poll = |body: &dyn Fn(&[u8]) -> Vec<u8>| {
+            let (req, ctx) = polling.create_poll_request(RELAY).expect("valid poll request");
+            (polling.clone(), body(&req.body), ctx)
+        };
+        let (s, body, ctx) = poll(&|_| garbage.to_vec());
+        assert_next_step!(
+            s.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("garbage should be rejected"),
+            sender_next_step,
+            NextStep::TryNextRelay
+        );
+        let (s, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 500));
+        assert_next_step!(
+            s.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("a server error should be rejected"),
+            sender_next_step,
+            NextStep::RetryLater
+        );
+        let (s, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 400));
+        assert_next_step!(
+            s.process_response(&body, ctx)
+                .save(&crate::InMemoryPersister::default())
+                .expect_err("a client error should be rejected"),
+            sender_next_step,
+            NextStep::Fatal
+        );
+        let (s, body, ctx) = poll(&|req| ohttp_gateway_status_response(req, 400));
+        assert_next_step!(
+            s.process_response(&body, ctx)
+                .save(&FailingPersister::new())
+                .expect_err("the failure should not be persisted"),
+            sender_next_step,
+            NextStep::StorageFailed
+        );
     }
 }

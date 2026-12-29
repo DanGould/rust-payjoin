@@ -176,6 +176,58 @@ void main() {
     });
   });
 
+  group("Test relay next step", () {
+    const relay = "https://relay.example.org";
+
+    payjoin.Initialized receiver() => payjoin.ReceiverBuilder(
+      address: "2MuyMrZHkbHbfjudmKUy45dU4P17pjG2szK",
+      directory: "https://example.com",
+      ohttpKeys: payjoin.OhttpKeys.decode(bytes: ohttpKeys),
+    ).build().save(persister: InMemoryReceiverPersister());
+
+    final relayFault = Uint8List(payjoin.maxRelayResponseBytes());
+
+    test("Test receiver tries the next relay after a relay fault", () {
+      final initialized = receiver();
+      final request = initialized.createPollRequest(ohttpRelay: relay);
+      expect(
+        () => initialized
+            .processResponse(body: relayFault, ctx: request.clientResponse)
+            .save(persister: InMemoryReceiverPersister()),
+        throwsA(
+          isA<payjoin.ReceiverPersistedException>().having(
+            (e) => payjoin.receiverNextStep(error: e),
+            'next step',
+            payjoin.RelayNextStep.tryNextRelay,
+          ),
+        ),
+      );
+    });
+
+    test("Test sender tries the next relay after a relay fault", () {
+      final sender =
+          payjoin.SenderBuilder(
+                psbt: payjoin.originalPsbt(),
+                uri: receiver().pjUri(),
+              )
+              .buildRecommended(minFeeRateSatPerKwu: 1000)
+              .save(persister: InMemorySenderPersister());
+      final request = sender.createV2PostRequest(ohttpRelay: relay);
+      expect(
+        () => sender
+            .processResponse(response: relayFault, postCtx: request.ohttpCtx)
+            .save(persister: InMemorySenderPersister()),
+        throwsA(
+          isA<payjoin.SenderPersistedException>().having(
+            (e) => payjoin.senderNextStep(error: e),
+            'next step',
+            payjoin.RelayNextStep.tryNextRelay,
+          ),
+        ),
+      );
+    });
+  });
+
   group("Test Post-Quantum", () {
     test("Test retry carries the error", () {
       final pqBuilder = receiverBuilder().withPostQuantum();
