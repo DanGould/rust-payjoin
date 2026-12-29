@@ -568,8 +568,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             raise
 
     async def test_poll_fails_over_in_the_session_relay_order(self):
-        """A wallet's whole relay loop: try the session's relays in order,
-        move on only when a relay fails, and stop at the directory's answer."""
+        """A wallet's whole relay loop: try the session's relays in the
+        order its picker gives, move on only when a relay fails, and stop at
+        the directory's answer. The next request starts at the relay that
+        worked."""
         services = TestServices.initialize()
         services.wait_for_services_ready()
         directory = services.directory_url()
@@ -605,12 +607,13 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
             receiver_next_step(garbage.exception), RelayNextStep.TRY_NEXT_RELAY
         )
 
+        picker = RelayPicker()
         tried = []
         outcome = None
         async with httpx2.AsyncClient(
             timeout=relay_timeout_seconds(), trust_env=False
         ) as http:
-            for relay in relays:
+            for relay in picker.order(relays):
                 tried.append(relay)
                 req = session.create_poll_request(relay)
                 try:
@@ -621,8 +624,10 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                     )
                     response.raise_for_status()
                 except httpx2.HTTPError:
+                    picker.relay_failed(relay)
                     continue
                 if len(response.content) > max_relay_response_bytes():
+                    picker.relay_failed(relay)
                     continue
                 try:
                     outcome = session.process_response(
@@ -630,12 +635,17 @@ class TestPayjoin(unittest.IsolatedAsyncioTestCase):
                     ).save(persister)
                 except ReceiverPersistedError as e:
                     if receiver_next_step(e) == RelayNextStep.TRY_NEXT_RELAY:
+                        picker.relay_failed(relay)
                         continue
+                    picker.relay_worked(relay)
                     raise
+                picker.relay_worked(relay)
                 break
         self.assertIsNotNone(outcome)
         self.assertTrue(outcome.is_STASIS())
         self.assertEqual(tried, [dead + "/", live + "/"])
+        # The dead relay goes behind the one that worked for the next poll.
+        self.assertEqual(picker.order(relays), [live + "/", dead + "/"])
 
     async def test_integration_v2_to_v2_callback(self):
         await self._run_integration_v2_to_v2("callback")

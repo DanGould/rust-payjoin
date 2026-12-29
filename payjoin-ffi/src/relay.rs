@@ -98,6 +98,52 @@ pub fn sender_next_step(error: SenderPersistedError) -> RelayNextStep {
     }
 }
 
+/// Remembers the relays that failed one session and orders the session's
+/// relays around them for each request. See [`payjoin::relay::RelayPicker`].
+///
+/// Keep one per session. For each request, pass the session's `relays` to
+/// [`Self::order`], send the request through the first relay that works,
+/// and report each relay tried with [`Self::relay_failed`] or
+/// [`Self::relay_worked`]. A relay failed when the request through it did
+/// not complete within [`relay_timeout_seconds`], its response was longer
+/// than [`max_relay_response_bytes`], or the session's next step is
+/// [`RelayNextStep::TryNextRelay`].
+#[derive(Debug, Default, uniffi::Object)]
+pub struct RelayPicker(std::sync::Mutex<payjoin::relay::RelayPicker>);
+
+#[uniffi::export]
+impl RelayPicker {
+    /// A picker for a session no relay has failed yet.
+    #[uniffi::constructor]
+    pub fn new() -> Self { Self::default() }
+
+    /// `relays`, the session's relays in its order, in the order to try them
+    /// for the next request. A relay that failed within the last ten minutes
+    /// goes behind the next relay that has not.
+    pub fn order(&self, relays: Vec<String>) -> Result<Vec<String>, UrlParseError> {
+        ordered(relays, |relays| self.picker().order(relays))
+    }
+
+    /// Record that the request through `relay` failed.
+    pub fn relay_failed(&self, relay: String) -> Result<(), UrlParseError> {
+        self.picker().relay_failed(&payjoin::Url::parse(&relay)?);
+        Ok(())
+    }
+
+    /// Record that `relay` carried the directory's response.
+    pub fn relay_worked(&self, relay: String) -> Result<(), UrlParseError> {
+        self.picker().relay_worked(&payjoin::Url::parse(&relay)?);
+        Ok(())
+    }
+}
+
+impl RelayPicker {
+    fn picker(&self) -> std::sync::MutexGuard<'_, payjoin::relay::RelayPicker> {
+        // A panic while holding the lock leaves the failures as they were.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Parse `relays`, put them in a session's order and print them again.
 pub(crate) fn ordered(
     relays: Vec<String>,
@@ -186,6 +232,26 @@ mod tests {
             assert_eq!(again.expect("URLs should parse"), ordered);
             assert!(invalid.is_err());
         }
+    }
+
+    /// The binding picker orders relays as the library's does.
+    #[test]
+    fn relay_picker_follows_the_library() {
+        let relays: Vec<String> =
+            ["https://a.example/", "https://b.example/", "https://c.example/"]
+                .map(String::from)
+                .to_vec();
+        let picker = RelayPicker::new();
+        assert_eq!(picker.order(relays.clone()).expect("URLs should parse"), relays);
+        picker.relay_failed(relays[0].clone()).expect("URL should parse");
+        assert_eq!(
+            picker.order(relays.clone()).expect("URLs should parse"),
+            [&relays[1], &relays[0], &relays[2]].map(Clone::clone)
+        );
+        picker.relay_worked(relays[0].clone()).expect("URL should parse");
+        assert_eq!(picker.order(relays.clone()).expect("URLs should parse"), relays);
+        assert!(picker.order(vec!["not a url".to_string()]).is_err());
+        assert!(picker.relay_failed("not a url".to_string()).is_err());
     }
 
     /// A persister whose every write fails, as a full disk would.

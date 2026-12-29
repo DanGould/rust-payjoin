@@ -135,6 +135,17 @@ class TestRelayNextStep(unittest.TestCase):
         )
 
 
+class TestRelayPicker(unittest.TestCase):
+    def test_failed_relay_goes_behind_the_next(self):
+        relays = ["https://a.example/", "https://b.example/", "https://c.example/"]
+        picker = payjoin.RelayPicker()
+        self.assertEqual(picker.order(relays), relays)
+        picker.relay_failed(relays[0])
+        self.assertEqual(picker.order(relays), [relays[1], relays[0], relays[2]])
+        picker.relay_worked(relays[0])
+        self.assertEqual(picker.order(relays), relays)
+
+
 class TestClassifyReceiverTx(unittest.TestCase):
     def test_classify_receiver_tx_without_fallback(self):
         # A session that has not received the original has nothing to compare

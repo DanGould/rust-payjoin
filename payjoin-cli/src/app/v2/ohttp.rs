@@ -5,12 +5,13 @@
 //! for every request and after a resume, and moves on to the next relay when
 //! one fails. Keeping one order limits the relays that see the client's IP
 //! address and could link it to the session's mailbox by colluding with the
-//! directory. A relay that failed a session is tried after the next relay
-//! that has not, for the next ten minutes or until it succeeds, so one that stalls
-//! costs the timeout once rather than on every poll. It still comes before
-//! the relays the session has not used: if the relay in use fails too, the
-//! session goes back to one that has already seen its IP address before it
-//! shows that address to another. Every attempt is recorded in the database so
+//! directory. Each session has a [`RelayPicker`], which tries a relay that
+//! failed the session after the next relay that has not, for the next ten
+//! minutes or until it succeeds, so one that stalls costs the timeout once
+//! rather than on every poll. It still comes before the relays the session
+//! has not used: if the relay in use fails too, the session goes back to one
+//! that has already seen its IP address before it shows that address to
+//! another. Every attempt is recorded in the database so
 //! `payjoin-cli relay-stats` can show how often each relay has failed.
 //!
 //! `post_via_relay` sends one [`RelayExchange`] and has the session process
@@ -50,10 +51,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use payjoin::relay::is_independent;
+use payjoin::relay::{is_independent, RelayPicker};
 use payjoin::Url;
 
 use super::relay_exchange::{
@@ -64,23 +65,16 @@ use crate::app::http_agent;
 use crate::db::v2::SessionId;
 use crate::db::Database;
 
-/// How long a relay that failed is tried after one that has not. Long enough that
-/// a relay that stalls costs the timeout once rather than on every poll,
-/// short enough that a relay that recovers is soon used again.
-const DEMOTION: Duration = Duration::from_secs(10 * 60);
-
-/// Keyed by session and relay URL.
-type RelayFailures = HashMap<(Option<SessionId>, String), Instant>;
+/// Each session's relay failures. Exchanges before a session exists share
+/// the `None` entry.
+type RelayPickers = HashMap<Option<SessionId>, RelayPicker>;
 
 #[derive(Debug, Clone)]
 pub struct MailroomManager {
     config: Config,
     db: Arc<Database>,
     failed_directories: Arc<Mutex<Vec<Url>>>,
-    /// When each relay last failed a session, until it next succeeds for
-    /// that session. Exchanges before a session exists share the `None`
-    /// entry.
-    relay_failures: Arc<Mutex<RelayFailures>>,
+    relay_pickers: Arc<Mutex<RelayPickers>>,
     relay_timeout: Duration,
 }
 
@@ -90,7 +84,7 @@ impl MailroomManager {
             config,
             db,
             failed_directories: Arc::new(Mutex::new(Vec::new())),
-            relay_failures: Arc::new(Mutex::new(HashMap::new())),
+            relay_pickers: Arc::new(Mutex::new(HashMap::new())),
             relay_timeout: payjoin::relay::RELAY_TIMEOUT,
         }
     }
@@ -100,8 +94,8 @@ impl MailroomManager {
     }
 
     /// The configured relays that may carry requests to `directory`, in a new
-    /// random order with each relay that failed within [`DEMOTION`] moved
-    /// behind the next one that did not.
+    /// random order as the exchanges before a session's [`RelayPicker`]
+    /// orders it.
     ///
     /// Fails when no relay is configured, or when no configured relay is
     /// independent of `directory` (see [`is_independent`]).
@@ -121,14 +115,12 @@ impl MailroomManager {
             ));
         }
         relays.shuffle(&mut payjoin::bitcoin::key::rand::thread_rng());
-        self.demote_failed(&None, &mut relays);
-        Ok(relays)
+        Ok(self.order_for(&None, &relays))
     }
 
     /// Send `state`'s request through the configured relays, in the
-    /// session's order with each relay that failed within [`DEMOTION`] moved
-    /// behind the next one that did not, until a response passes OHTTP
-    /// decapsulation or every relay fails.
+    /// session's order as its [`RelayPicker`] orders it, until a response
+    /// passes OHTTP decapsulation or every relay fails.
     ///
     /// A relay fails when the HTTP request fails, the body cannot be read, or
     /// the response fails OHTTP decapsulation, and the next relay is tried.
@@ -146,7 +138,7 @@ impl MailroomManager {
         persister: &S::Persister,
     ) -> Result<RelayOutcome<S>> {
         let configured = &self.config.v2()?.ohttp_relays;
-        let mut relays = state.relays(configured);
+        let relays = state.relays(configured);
         if relays.is_empty() && !configured.is_empty() {
             return Err(anyhow!(
                 "Every configured OHTTP relay is run by the operator of this session's \
@@ -154,37 +146,22 @@ impl MailroomManager {
                  to your mailbox, so add an ohttp_relays entry run by another operator."
             ));
         }
-        self.demote_failed(&persister.session(), &mut relays);
+        let relays = self.order_for(&persister.session(), &relays);
         self.post_via_relays(relays, state, persister).await
     }
 
-    /// Move each relay that failed `session` within [`DEMOTION`] behind the
-    /// next relay in `relays` that did not, keeping their order.
+    /// `relays` in the order `session`'s [`RelayPicker`] tries them.
     ///
     /// Only the session's own failures count. A relay that failed another
     /// session, perhaps towards another directory, may work for this one,
     /// and passing over it would show this session's IP address to one
     /// relay more than it needs.
-    ///
-    /// Not to the back: the relays ahead of the first working one are those
-    /// a session has already tried, so they have seen the client's IP
-    /// address. If the working one fails in turn, they are tried again
-    /// before any relay the session has not used.
-    fn demote_failed(&self, session: &Option<SessionId>, relays: &mut Vec<Url>) {
-        let failures = self.relay_failures.lock().expect("Lock should not be poisoned");
-        let mut failed = Vec::new();
-        let mut ordered = Vec::with_capacity(relays.len());
-        for relay in relays.drain(..) {
-            let key = (session.clone(), relay.to_string());
-            if failures.get(&key).is_some_and(|at| at.elapsed() < DEMOTION) {
-                failed.push(relay);
-            } else {
-                ordered.push(relay);
-                ordered.append(&mut failed);
-            }
+    fn order_for(&self, session: &Option<SessionId>, relays: &[Url]) -> Vec<Url> {
+        let pickers = self.relay_pickers.lock().expect("Lock should not be poisoned");
+        match pickers.get(session) {
+            Some(picker) => picker.order(relays),
+            None => relays.to_vec(),
         }
-        ordered.append(&mut failed);
-        *relays = ordered;
     }
 
     /// [`Self::post_via_relay`], trying `relays` in the given order.
@@ -255,10 +232,11 @@ impl MailroomManager {
     /// error is logged and otherwise ignored so that it cannot fail the
     /// request.
     fn record_relay_success(&self, session: &Option<SessionId>, relay: &Url) {
-        self.relay_failures
-            .lock()
-            .expect("Lock should not be poisoned")
-            .remove(&(session.clone(), relay.to_string()));
+        if let Some(picker) =
+            self.relay_pickers.lock().expect("Lock should not be poisoned").get_mut(session)
+        {
+            picker.relay_worked(relay);
+        }
         if let Err(e) = self.db.record_relay_success(relay.as_str()) {
             tracing::warn!("Failed to record success for relay {relay}: {e}");
         }
@@ -273,10 +251,12 @@ impl MailroomManager {
         relay: &Url,
         error: impl fmt::Display,
     ) {
-        self.relay_failures
+        self.relay_pickers
             .lock()
             .expect("Lock should not be poisoned")
-            .insert((session.clone(), relay.to_string()), Instant::now());
+            .entry(session.clone())
+            .or_default()
+            .relay_failed(relay);
         if let Err(e) = self.db.record_relay_failure(relay.as_str(), &error.to_string()) {
             tracing::warn!("Failed to record failure for relay {relay}: {e}");
         }
@@ -1263,33 +1243,29 @@ mod tests {
         assert_eq!((down.requests(), good.requests()), (1, 3));
     }
 
-    /// A relay that failed goes behind the next relay that has not, ahead of
-    /// the relays after that one. When the relay in use fails too, the
-    /// session so returns to one it has already used before trying a new one.
+    /// Each session's failures reorder only that session's relays. The
+    /// order itself is the library's [`RelayPicker`], tested there.
     #[test]
-    fn failed_relay_stays_ahead_of_unused_relays() {
+    fn each_session_orders_around_its_own_failures() {
         let tmp = tempfile::tempdir().expect("tempdir should be created");
         let [a, b, c] = ["https://two.example", "https://three.example", "https://four.example"];
         let manager = manager_for(&[a, b, c], &["https://one.example"], tmp.path());
-        let demoted = |session: &Option<SessionId>| {
-            let mut relays = vec![url(a), url(b), url(c)];
-            manager.demote_failed(session, &mut relays);
-            relays
-        };
+        let ordered =
+            |session: &Option<SessionId>| manager.order_for(session, &[url(a), url(b), url(c)]);
         let session = Some(SessionId(uuid::Uuid::now_v7()));
         let other = Some(SessionId(uuid::Uuid::now_v7()));
 
-        assert_eq!(demoted(&session), [url(a), url(b), url(c)]);
+        assert_eq!(ordered(&session), [url(a), url(b), url(c)]);
         manager.record_relay_failure(&session, &url(a), "down");
-        assert_eq!(demoted(&session), [url(b), url(a), url(c)]);
+        assert_eq!(ordered(&session), [url(b), url(a), url(c)]);
         manager.record_relay_failure(&session, &url(b), "down");
-        assert_eq!(demoted(&session), [url(c), url(a), url(b)]);
+        assert_eq!(ordered(&session), [url(c), url(a), url(b)]);
         // What failed one session is still tried first by another.
-        assert_eq!(demoted(&other), [url(a), url(b), url(c)]);
-        assert_eq!(demoted(&None), [url(a), url(b), url(c)]);
+        assert_eq!(ordered(&other), [url(a), url(b), url(c)]);
+        assert_eq!(ordered(&None), [url(a), url(b), url(c)]);
         manager.record_relay_success(&session, &url(a));
         manager.record_relay_success(&session, &url(b));
-        assert_eq!(demoted(&session), [url(a), url(b), url(c)]);
+        assert_eq!(ordered(&session), [url(a), url(b), url(c)]);
     }
 
     /// A relay that failed is not the first one tried when fetching keys.

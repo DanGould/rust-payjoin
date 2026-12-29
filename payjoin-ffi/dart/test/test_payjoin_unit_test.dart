@@ -228,6 +228,22 @@ void main() {
     });
   });
 
+  group("Test relay picker", () {
+    test("Test failed relay goes behind the next", () {
+      final relays = [
+        "https://a.example/",
+        "https://b.example/",
+        "https://c.example/",
+      ];
+      final picker = payjoin.RelayPicker();
+      expect(picker.order(relays: relays), relays);
+      picker.relayFailed(relay: relays[0]);
+      expect(picker.order(relays: relays), [relays[1], relays[0], relays[2]]);
+      picker.relayWorked(relay: relays[0]);
+      expect(picker.order(relays: relays), relays);
+    });
+  });
+
   group("Test Post-Quantum", () {
     test("Test retry carries the error", () {
       final pqBuilder = receiverBuilder().withPostQuantum();
